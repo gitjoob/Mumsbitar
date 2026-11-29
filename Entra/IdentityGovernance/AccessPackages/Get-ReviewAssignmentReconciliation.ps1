@@ -16,6 +16,13 @@ unknown, all candidates are blocked because a conflict cannot be ruled out.
 Decisions reviewing a nested group itself are reported separately, not matched
 to individual users or used to block their assignments.
 
+For a quick read-only test, supply -AccessPackageId, -ReviewId and -GroupId
+alongside -CatalogId. This checks only that package and the latest instance
+of that review, plus current direct user members of the group. It saves a
+diagnostic JSON report, not a removal candidate CSV. Other reviews and pending
+requests are not checked, so these matches are not authorization to remove.
+This mode cannot be combined with -Remediate.
+
 Pause backfill, reviews and other changes until remediation finishes, and run
 only one remediation at a time. Graph cannot lock these objects against
 concurrent changes. Review and package data is reused during a run to avoid
@@ -39,16 +46,19 @@ Connect-MgGraph -Scopes 'AccessReview.Read.All','EntitlementManagement.ReadWrite
 .\Get-ReviewAssignmentReconciliation.ps1 -CatalogId '<catalog ID>' -Remediate
 # Add -WhatIf to preview without submitting removals.
 #>
-[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium', DefaultParameterSetName = 'Catalog')]
 param(
 	[Parameter(Mandatory)][guid]$CatalogId,
+	[Parameter(Mandatory, ParameterSetName = 'Targeted')][guid]$AccessPackageId,
+	[Parameter(Mandatory, ParameterSetName = 'Targeted')][guid]$ReviewId,
+	[Parameter(Mandatory, ParameterSetName = 'Targeted')][Alias('GroupId')][guid]$TargetGroupId,
 	[ValidateRange(1, 36500)][int]$LookbackDays = 30,
 	[string]$ReviewPrefix = '',
 	[datetimeoffset]$ReviewStartedFrom,
 	[datetimeoffset]$ReviewStartedBefore,
 	[ValidateNotNullOrEmpty()][string]$ReportPath = (Join-Path (Get-Location).Path "reconciliation-$([datetime]::UtcNow.ToString('yyyyMMddTHHmmssfff'))-$([guid]::NewGuid().ToString('N')).json"),
 	[string]$AuditPath,
-	[switch]$Remediate
+	[Parameter(ParameterSetName = 'Catalog')][switch]$Remediate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -62,6 +72,10 @@ if ($explicitReviewWindow -and
 if (-not $explicitReviewWindow) { $ReviewStartedFrom = $windowStart; $ReviewStartedBefore = $windowEnd }
 if ($CatalogId -eq [guid]::Empty -or $ReviewStartedFrom -ge $ReviewStartedBefore) {
 	throw 'Supply a non-empty catalog ID and valid start/end windows.'
+}
+if ($PSCmdlet.ParameterSetName -eq 'Targeted' -and
+	($AccessPackageId -eq [guid]::Empty -or $ReviewId -eq [guid]::Empty -or $TargetGroupId -eq [guid]::Empty)) {
+	throw 'Supply non-empty access package, review and group IDs for the targeted test.'
 }
 if (Test-Path -LiteralPath $ReportPath) { throw 'The report path already exists; choose a new file.' }
 if ($Remediate -and -not $AuditPath) {
@@ -509,6 +523,92 @@ function Write-ReconciliationAudit {
 	$Stream.Flush($true)
 }
 
+function Write-ReconciliationReport {
+	param([string]$Path, $Report)
+	$json = $Report | ConvertTo-Json -Depth 40
+	$stream = [System.IO.File]::Open($Path, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+	try {
+		$writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false))
+		try { $writer.Write($json) } finally { $writer.Dispose() }
+	} finally { $stream.Dispose() }
+}
+
+function Invoke-ReconciliationTargetedCheck {
+	Show-ReconciliationProgress 'Checking the selected package and review instance' -Force
+	$package = Invoke-MgGraphRequest -Method GET -Uri "$em/accessPackages/$AccessPackageId`?`$expand=catalog,resourceRoleScopes(`$expand=role,scope)" -OutputType Hashtable -ErrorAction Stop
+	if ($package.id -ne $AccessPackageId.ToString() -or
+		$package.catalog.id -ne $CatalogId.ToString()) { throw 'The selected package identity or catalog could not be verified.' }
+	if ($null -eq $package.resourceRoleScopes) { throw 'The selected package has no resource role data.' }
+	$roles = @($package.resourceRoleScopes)
+	if ($package.'resourceRoleScopes@odata.nextLink') { $roles += @(Get-ReconciliationCollection $package.'resourceRoleScopes@odata.nextLink') }
+	if ($roles.Count -ne 1 -or $roles[0].role.originSystem -ne 'AadGroup' -or
+		$roles[0].scope.originSystem -ne 'AadGroup' -or $roles[0].scope.isRootScope -ne $true -or
+		$roles[0].scope.originId -ne $TargetGroupId.ToString() -or $roles[0].role.originId -ne "Member_$TargetGroupId") {
+		throw 'The selected package must grant exactly the selected group Member role.'
+	}
+	$instances = @(Get-ReconciliationCollection "$reviews/$ReviewId/instances")
+	if (-not $instances.Count) { throw 'The selected review has no instances.' }
+	$instance = @($instances | Sort-Object { Get-ReconciliationTime $_.startDateTime 'review instance start' } -Descending)[0]
+	if (-not $instance.id -or -not $instance.status) { throw 'The latest review instance has no ID or status.' }
+	Write-Host "Using latest review instance: $($instance.id), status $($instance.status). Review window and prefix filters do not apply to this targeted test."
+	$decisions = @(Get-ReconciliationCollection "$reviews/$ReviewId/instances/$([uri]::EscapeDataString([string]$instance.id))/decisions")
+	$deniedUsers = @{}
+	$excluded = [System.Collections.Generic.List[object]]::new()
+	$denialCount = 0
+	$nestedCount = 0
+	foreach ($decision in $decisions) {
+		if (-not $decision.id -or -not $decision.decision) { throw 'A review decision has no ID or decision.' }
+		if ($decision.decision -ne 'Deny') { continue }
+		$denialCount++
+		if (Get-ReconciliationGroupPrincipalId $decision) { $nestedCount++; continue }
+		$ids = Get-ReconciliationDecisionIds $decision $instance.scope
+		$reason = if ($decision.applyResult -ne 'AppliedSuccessfully') { 'Deny was not successfully applied.' }
+			elseif (-not $ids.UserId -or $ids.GroupId -ne $TargetGroupId.ToString()) { 'User or selected group could not be verified.' }
+			elseif (-not (Test-ReconciliationFinishedInstance ([string]$instance.status))) { 'Review instance is not finished.' }
+			elseif (-not (Test-ReconciliationDirectScope $instance.scope $TargetGroupId.ToString())) { 'Review is not an identifiable direct membership review.' }
+		if ($reason) {
+			$excluded.Add([pscustomobject]@{ DecisionId = [string]$decision.id; Reason = $reason })
+			continue
+		}
+		$deniedUsers[$ids.UserId] = $true
+	}
+	Show-ReconciliationProgress 'Reading selected package assignments and current group users' -Force
+	$filter = [uri]::EscapeDataString("accessPackage/id eq '$AccessPackageId'")
+	$assignments = @(Get-ReconciliationCollection "$em/assignments?`$filter=$filter&`$expand=target")
+	$members = @(Get-ReconciliationCollection "$script:graphBase/groups/$TargetGroupId/members/microsoft.graph.user?`$select=id")
+	$memberIds = @{}
+	foreach ($member in $members) {
+		if (-not $member.id) { throw 'A group member has no ID; membership counts are incomplete.' }
+		$memberIds[[string]$member.id] = $true
+	}
+	$delivered = @($assignments | Where-Object state -EQ 'delivered')
+	$matches = @(foreach ($assignment in $delivered) {
+		if (-not $assignment.id -or -not $assignment.target.objectId) { throw 'A delivered assignment has no ID or user; matching is incomplete.' }
+		if ($deniedUsers.ContainsKey([string]$assignment.target.objectId)) {
+			[pscustomobject]@{ AssignmentId = [string]$assignment.id; UserId = [string]$assignment.target.objectId
+				CurrentlyDirectGroupMember = $memberIds.ContainsKey([string]$assignment.target.objectId) }
+		}
+	})
+	$summary = [pscustomobject]@{
+		AccessPackageId = $AccessPackageId.ToString(); ReviewId = $ReviewId.ToString(); GroupId = $TargetGroupId.ToString()
+		InstanceId = [string]$instance.id; InstanceStatus = [string]$instance.status
+		TotalAssignments = $assignments.Count; DeliveredAssignments = $delivered.Count
+		DenyDecisions = $denialCount; NestedGroupDenys = $nestedCount; ExcludedUserDenys = $excluded.Count
+		UniqueAppliedUserDenys = $deniedUsers.Count; CurrentDirectUserMembers = $memberIds.Count
+		MatchingAssignments = $matches.Count
+		MatchingUsersStillInGroup = @($matches | Where-Object CurrentlyDirectGroupMember | Select-Object -ExpandProperty UserId -Unique).Count
+	}
+	$fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath)
+	Write-ReconciliationReport $fullPath ([ordered]@{
+		SchemaVersion = 1; Mode = 'TargetedReadOnlyCheck'; TenantId = [string]$context.TenantId
+		Summary = $summary; Matches = $matches; ExcludedUserDenys = @($excluded.ToArray())
+		Limitations = @('Only the latest instance of the selected review is checked.', 'Other reviews and pending requests are not checked; matches are not approved removals.', 'Membership reads may reflect Graph replication delays.')
+	})
+	Write-Host "Targeted diagnostic saved to $fullPath."
+	Write-Warning 'Read-only match test only: no removals submitted, and other reviews or pending requests were not checked.'
+	$summary
+}
+
 try {
 Show-ReconciliationProgress 'Connecting and reading review definitions' -Force
 Write-Warning 'Reports, candidate selections and audit logs contain sensitive user and access data; store them privately.'
@@ -522,6 +622,10 @@ $em = "$script:graphBase/identityGovernance/entitlementManagement"
 $reviews = "$script:graphBase/identityGovernance/accessReviews/definitions"
 Show-ReconciliationProgress 'Checking tenant-wide visibility' -Force
 Assert-ReconciliationVisibility $context
+if ($PSCmdlet.ParameterSetName -eq 'Targeted') {
+	Invoke-ReconciliationTargetedCheck
+	return
+}
 Write-Host "Catalog: $CatalogId (all packages). Reviews overlapping $($ReviewStartedFrom.ToString('o')) through $($ReviewStartedBefore.ToString('o'))."
 Write-Warning 'Pause backfill, review decisions and other assignment or package changes until remediation finishes.'
 $started = [datetimeoffset]::UtcNow
@@ -753,12 +857,7 @@ $report = [ordered]@{
 	UnknownConflictUserAndResource = if ($conflicts) { $conflicts.UnknownUserAndResource } else { $false }
 	DecisionsWithoutMatchingPackage = $noPackageMatches; Results = @($rows.ToArray())
 }
-$json = $report | ConvertTo-Json -Depth 40
-$stream = [System.IO.File]::Open($fullPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-try {
-	$writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false))
-	try { $writer.Write($json) } finally { $writer.Dispose() }
-} finally { $stream.Dispose() }
+Write-ReconciliationReport $fullPath $report
 Write-Host "Inventory report saved to $fullPath. $($rows.Count) result(s); $($issues.Count) unidentified decision(s); $($packageIssues.Count) package issue(s)."
 if ($groupPrincipalDecisions.Count) {
 	Write-Host "$($groupPrincipalDecisions.Count) Deny decision(s) reviewed nested groups, not users; recorded separately and excluded from user assignment matching."

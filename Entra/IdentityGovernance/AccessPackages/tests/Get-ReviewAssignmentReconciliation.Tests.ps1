@@ -4,6 +4,8 @@ BeforeAll {
 	$script:catalog = '11111111-1111-1111-1111-111111111111'
 	$script:group = '22222222-2222-2222-2222-222222222222'
 	$script:userId = '33333333-3333-3333-3333-333333333333'
+	$script:targetPackageId = '44444444-4444-4444-4444-444444444444'
+	$script:targetReviewId = '55555555-5555-5555-5555-555555555555'
 	$script:base = 'https://graph.microsoft.com/v1.0'
 	function Invoke-Report {
 		param([string]$Path)
@@ -22,6 +24,10 @@ BeforeAll {
 	}
 	function Read-Audit {
 		@(Get-Content -LiteralPath $script:auditPath | ForEach-Object { $_ | ConvertFrom-Json })
+	}
+	function Invoke-TargetedCheck {
+		& $script:path -CatalogId $script:catalog -AccessPackageId $script:targetPackageId `
+			-ReviewId $script:targetReviewId -GroupId $script:group -ReportPath $script:reportPath
 	}
 }
 
@@ -43,6 +49,7 @@ Describe 'Review assignment reconciliation' {
 			Package = @{ id = 'package-1'; displayName = 'Package'; createdDateTime = '2026-01-02T00:00:00Z'; catalog = @{ id = $script:catalog } }
 			ExtraDefinitions = @(); OtherDecisions = @(); OtherStatus = 'Completed'; OtherScope = $null; LiveRoles = $null; LiveDecision = $null; LiveAssignments = $null
 			ExtraPackages = @(); OtherPackageRoles = @()
+			TargetMembers = @(); TargetInstances = $null
 			Broken = $false; NextPage = $null; FailPost = $false; ResponseState = 'submitted'
 			Posts = [System.Collections.Generic.List[object]]::new()
 		}
@@ -59,6 +66,16 @@ Describe 'Review assignment reconciliation' {
 			}
 			if ($Method -ne 'GET') { throw 'Unexpected write method' }
 			switch -Regex ($Uri) {
+				'/accessPackages/44444444-4444-4444-4444-444444444444\?' {
+					return @{ id = '44444444-4444-4444-4444-444444444444'; catalog = $fixture.Package.catalog; resourceRoleScopes = $fixture.Roles }
+				}
+				'/definitions/55555555-5555-5555-5555-555555555555/instances$' {
+					if ($null -ne $fixture.TargetInstances) { return @{ value = $fixture.TargetInstances } }
+					return @{ value = @($fixture.Instance) }
+				}
+				'/groups/22222222-2222-2222-2222-222222222222/members/microsoft.graph.user\?' {
+					return @{ value = $fixture.TargetMembers }
+				}
 				'/accessReviews/definitions$' { return @{ value = @(@{ id = 'review-1'; displayName = 'AR example' }) + $fixture.ExtraDefinitions; '@odata.nextLink' = $fixture.NextPage } }
 				'/accessReviews/definitions\?page=2$' { return @{ value = @() } }
 				'/definitions/review-1$' { return @{ id = 'review-1'; displayName = 'AR example' } }
@@ -114,6 +131,90 @@ Describe 'Review assignment reconciliation' {
 		$report.PreliminaryCandidateCount | Should -Be 1
 		(Import-Csv -LiteralPath $report.PreliminarySelectionPath).AssignmentId | Should -Be 'assignment-1'
 		Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -ne 'GET' } -Times 0
+	}
+
+	It 'tests only the selected package and review without tenant-wide conflict scans or writes' {
+		$script:fixture.TargetMembers = @(@{ id = $script:userId })
+		$summary = Invoke-TargetedCheck
+		$summary.DeliveredAssignments | Should -Be 1
+		$summary.UniqueAppliedUserDenys | Should -Be 1
+		$summary.CurrentDirectUserMembers | Should -Be 1
+		$summary.MatchingAssignments | Should -Be 1
+		$summary.MatchingUsersStillInGroup | Should -Be 1
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.Mode | Should -Be 'TargetedReadOnlyCheck'
+		$report.Matches[0].AssignmentId | Should -Be 'assignment-1'
+		Test-Path -LiteralPath "$script:reportPath.candidates.csv" | Should -BeFalse
+		Should -Invoke Invoke-MgGraphRequest -Times 0 -ParameterFilter {
+			$Method -ne 'GET' -or $Uri -match '/accessReviews/definitions$|/assignmentRequests\?'
+		}
+	}
+
+	It 'separates nested and unapplied Denys while matching a denied user no longer in the group' {
+		$nested = $script:fixture.Decisions[0].Clone()
+		$nested.id = 'nested'
+		$nested.principalLink = "$script:base/groups/66666666-6666-6666-6666-666666666666"
+		$nested.principal = @{ id = '66666666-6666-6666-6666-666666666666' }
+		$unapplied = $script:fixture.Decisions[0].Clone()
+		$unapplied.id = 'unapplied'
+		$unapplied.applyResult = 'NotApplied'
+		$script:fixture.Decisions += @($nested, $unapplied)
+		$script:fixture.Assignments += @{ id = 'expired'; state = 'expired'; target = @{ objectId = $script:userId } }
+		$summary = Invoke-TargetedCheck
+		$summary.DenyDecisions | Should -Be 3
+		$summary.NestedGroupDenys | Should -Be 1
+		$summary.ExcludedUserDenys | Should -Be 1
+		$summary.TotalAssignments | Should -Be 2
+		$summary.DeliveredAssignments | Should -Be 1
+		$summary.MatchingAssignments | Should -Be 1
+		$summary.MatchingUsersStillInGroup | Should -Be 0
+		$script:fixture.Posts.Count | Should -Be 0
+	}
+
+	It 'selects the latest instance instead of combining historical Denys' {
+		$latest = $script:fixture.Instance.Clone()
+		$latest.id = 'instance-2'
+		$latest.startDateTime = '2026-01-03T00:00:00Z'
+		$script:fixture.TargetInstances = @($script:fixture.Instance, $latest)
+		$summary = Invoke-TargetedCheck
+		$summary.InstanceId | Should -Be 'instance-2'
+		$summary.MatchingAssignments | Should -Be 0
+		Should -Invoke Invoke-MgGraphRequest -Times 0 -ParameterFilter { $Uri -match '/instances/instance-1/decisions$' }
+	}
+
+	It 'matches actual user IDs rather than subtracting the supplied large assignment and membership totals' {
+		$script:fixture.Assignments = @(foreach ($n in 1..2766) {
+			$id = 'aaaaaaaa-aaaa-aaaa-aaaa-{0:x12}' -f $n
+			@{ id = "assignment-$n"; state = 'delivered'; target = @{ objectId = $id } }
+		})
+		$script:fixture.Decisions = @(foreach ($n in @((1..1000) + (3001..3433))) {
+			$id = 'aaaaaaaa-aaaa-aaaa-aaaa-{0:x12}' -f $n
+			@{ id = "deny-$n"; decision = 'Deny'; applyResult = 'AppliedSuccessfully'
+				resourceLink = "$script:base/groups/$script:group"; principalLink = "$script:base/users/$id"
+				principal = @{ id = $id } }
+		})
+		$script:fixture.TargetMembers = @(foreach ($n in 1..1462) {
+			@{ id = ('aaaaaaaa-aaaa-aaaa-aaaa-{0:x12}' -f $n) }
+		})
+		$summary = Invoke-TargetedCheck
+		$summary.DeliveredAssignments | Should -Be 2766
+		$summary.DenyDecisions | Should -Be 1433
+		$summary.CurrentDirectUserMembers | Should -Be 1462
+		$summary.MatchingAssignments | Should -Be 1000
+		$script:fixture.Posts.Count | Should -Be 0
+	}
+
+	It 'requires exactly the selected group Member role before a targeted test' {
+		$script:fixture.Roles += $script:fixture.Roles[0]
+		{ Invoke-TargetedCheck } | Should -Throw '*exactly the selected group Member role*'
+		$script:fixture.Posts.Count | Should -Be 0
+	}
+
+	It 'does not allow targeted testing to submit remediation requests' {
+		{ & $script:path -CatalogId $script:catalog -AccessPackageId $script:targetPackageId `
+			-ReviewId $script:targetReviewId -GroupId $script:group -Remediate -ReportPath $script:reportPath } |
+			Should -Throw
+		$script:fixture.Posts.Count | Should -Be 0
 	}
 
 	It 'finds and remediates an assignment in one run without an adminAdd or CSV input' {
