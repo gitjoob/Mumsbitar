@@ -9,7 +9,8 @@ reports matches. Add -Remediate to find and submit eligible removals in the
 same run, or -Remediate -WhatIf to simulate the entire operation. The report
 and candidate CSV are outputs; no approval file is needed. Packages with
 multiple resources and uncertain or conflicting cases are reported for manual
-review and not removed automatically.
+review and not removed automatically. Direct group membership scopes can
+include filters; identities must still be identifiable and consistent.
 
 Pause backfill, reviews and other changes until remediation finishes, and run
 only one remediation at a time. Graph cannot lock these objects against
@@ -179,21 +180,38 @@ function Assert-ReconciliationVisibility {
 	}
 }
 
+function Get-ReconciliationDirectScopeGroup {
+	param($Scope)
+	if ([string]$Scope.queryType -ne 'MicrosoftGraph') { return $null }
+	$query = [string]$Scope.query
+	if ($query.StartsWith('./')) {
+		$root = [string]$Scope.queryRoot
+		if ($root -notmatch '^/(?:v1\.0/)?groups/[0-9a-fA-F-]{36}/?$') { return $null }
+		$query = "$($root.TrimEnd('/'))/$($query.Substring(2))"
+	}
+	if ($query -notmatch '^/(?:v1\.0/)?groups/([0-9a-fA-F-]{36})/members(?:/microsoft\.graph\.user)?/?(?:\?.*)?$') { return $null }
+	$id = [guid]::Empty
+	if (-not [guid]::TryParse($Matches[1], [ref]$id) -or $id -eq [guid]::Empty) { return $null }
+	$id.ToString()
+}
+
 function Test-ReconciliationDirectScope {
 	param($Scope, [string]$GroupId)
-	$query = [string]$Scope.query
-	$scopeType = [string]$Scope.queryType
-	$scopeType -eq 'MicrosoftGraph' -and $query -match "^/(?:v1\.0/)?groups/$([regex]::Escape($GroupId))/members(?:/microsoft\.graph\.user)?/?$"
+	$id = Get-ReconciliationDirectScopeGroup $Scope
+	[bool]($id -and $id -eq $GroupId)
+}
+
+function Test-ReconciliationFinishedInstance {
+	param([string]$Status)
+	$Status -in @('Completed', 'Applied')
 }
 
 function Get-ReconciliationDecisionIds {
 	param($Decision, $Scope)
 	$groupId = Get-ReconciliationLinkId ([string]$Decision.resourceLink) 'groups'
-	if (-not $Decision.resourceLink -and [string]$Scope.query -match '^/(?:v1\.0/)?groups/([0-9a-fA-F-]{36})/') {
-		$scopeId = [guid]::Empty
-		if ([guid]::TryParse($Matches[1], [ref]$scopeId) -and $scopeId -ne [guid]::Empty -and
-			(Test-ReconciliationDirectScope $Scope $scopeId.ToString())) { $groupId = $scopeId.ToString() }
-	}
+	if (-not $Decision.resourceLink) { $groupId = Get-ReconciliationDirectScopeGroup $Scope }
+	if ($groupId -and (($Decision.resource.type -and $Decision.resource.type -ne 'Group') -or
+		($Decision.resource.id -and [string]$Decision.resource.id -ne $groupId))) { $groupId = $null }
 	$userId = Get-ReconciliationLinkId ([string]$Decision.principalLink) 'users'
 	if (-not $Decision.principalLink -and $Decision.principal.'@odata.type' -match '^#?microsoft\.graph\.userIdentity$') {
 		$principalId = [guid]::Empty
@@ -205,6 +223,16 @@ function Get-ReconciliationDecisionIds {
 	if ($userId -and $Decision.principal.'@odata.type' -and
 		$Decision.principal.'@odata.type' -notmatch '^#?microsoft\.graph\.userIdentity$') { $userId = $null }
 	[pscustomobject]@{ GroupId = $groupId; UserId = $userId }
+}
+
+function Test-ReconciliationNonGroupDecision {
+	param($Decision, $Scope)
+	if ((Get-ReconciliationLinkId ([string]$Decision.resourceLink) 'groups') -or $Decision.resource.type -eq 'Group') { return $false }
+	if ([string]$Scope.query -match '^/(?:v1\.0/)?groups/' -or
+		[string]$Scope.queryRoot -match '^/(?:v1\.0/)?groups(?:/|$)') { return $false }
+	if ([string]$Scope.query -match '^/(?:v1\.0/)?servicePrincipals/[0-9a-fA-F-]{36}(?:/|$|\?)') { return $true }
+	[bool]((Get-ReconciliationLinkId ([string]$Decision.resourceLink) 'servicePrincipals') -or
+		$Decision.resource.type -in @('ServicePrincipal', 'DirectoryRole', 'AzureRole', 'AccessPackage', 'AccessPackageAssignmentPolicy', 'CustomDataProvidedResource'))
 }
 
 function Get-ReconciliationReviewConflicts {
@@ -224,11 +252,11 @@ function Get-ReconciliationReviewConflicts {
 		foreach ($instance in @(Get-ReconciliationReviewSnapshot "$definitionUri/instances")) {
 			if (-not $instance.id -or -not $instance.status) { throw 'A review instance has no ID or status; conflict checking is incomplete.' }
 			$scopeQuery = [string]$instance.scope.query
-			$scopeGroup = $null
-			if ($scopeQuery -match '^/(?:v1\.0/)?groups/([0-9a-fA-F-]{36})(?:/|$|\?)') { $scopeGroup = $Matches[1] }
+			$scopeGroup = Get-ReconciliationDirectScopeGroup $instance.scope
+			if (-not $scopeGroup -and $scopeQuery -match '^/(?:v1\.0/)?groups/([0-9a-fA-F-]{36})(?:/|$|\?)') { $scopeGroup = $Matches[1] }
 			if ($scopeGroup -and (Test-ReconciliationDirectScope $instance.scope $scopeGroup)) {
 				if (-not $groups.Contains($scopeGroup)) { continue }
-				if ($instance.status -ne 'Completed') {
+				if (-not (Test-ReconciliationFinishedInstance ([string]$instance.status))) {
 					$start = [datetimeoffset]::MinValue
 					if ($instance.status -ne 'NotStarted' -or
 						-not [datetimeoffset]::TryParse([string]$instance.startDateTime, [ref]$start) -or $start -le [datetimeoffset]::UtcNow) {
@@ -241,16 +269,24 @@ function Get-ReconciliationReviewConflicts {
 				if (-not $decision.id) { throw 'A review decision has no ID; conflict checking is incomplete.' }
 				$ids = Get-ReconciliationDecisionIds $decision $instance.scope
 				$groupId = $ids.GroupId
-				if ($groupId -and $scopeGroup -and $groupId -ne $scopeGroup -and $groups.Contains($scopeGroup)) {
-					$null = $uncertainGroups.Add($scopeGroup)
+				if ($groupId -and $scopeGroup -and $groupId -ne $scopeGroup) {
+					foreach ($id in @($groupId, $scopeGroup)) {
+						if ($groups.Contains($id)) { $null = $uncertainGroups.Add($id) }
+					}
+					continue
 				}
 				if (-not $groupId) {
+					$linkGroup = Get-ReconciliationLinkId ([string]$decision.resourceLink) 'groups'
+					$typedGroup = [guid]::Empty
+					$hasTypedGroup = $decision.resource.type -eq 'Group' -and
+						[guid]::TryParse([string]$decision.resource.id, [ref]$typedGroup) -and $typedGroup -ne [guid]::Empty
+					if ($linkGroup -and $groups.Contains($linkGroup)) { $null = $uncertainGroups.Add($linkGroup) }
+					if ($hasTypedGroup -and $groups.Contains($typedGroup.ToString())) { $null = $uncertainGroups.Add($typedGroup.ToString()) }
 					if ($scopeGroup) {
 						if ($groups.Contains($scopeGroup)) { $null = $uncertainGroups.Add($scopeGroup) }
 						continue
 					}
-					if ($decision.resourceLink -match '/v1\.0/servicePrincipals/[0-9a-fA-F-]{36}(?:/|$|\?)' -or
-						$scopeQuery -match '^/(?:v1\.0/)?servicePrincipals/[0-9a-fA-F-]{36}(?:/|$|\?)') { continue }
+					if ($linkGroup -or $hasTypedGroup -or (Test-ReconciliationNonGroupDecision $decision $instance.scope)) { continue }
 					throw 'A review decision has an unidentifiable resource; tenant-wide conflict checking is incomplete.'
 				}
 				if (-not $groups.Contains($groupId)) { continue }
@@ -278,8 +314,9 @@ function Get-ReconciliationReviewConflicts {
 function Get-ReconciliationEvidenceIssue {
 	param($Row)
 	$review = $Row.Review
-	if ($review.Decision -ne 'Deny' -or $review.ApplyResult -ne 'AppliedSuccessfully' -or $review.InstanceStatus -ne 'Completed') {
-		return 'The instance is not completed with an applied Deny.'
+	if ($review.Decision -ne 'Deny' -or $review.ApplyResult -ne 'AppliedSuccessfully' -or
+		-not (Test-ReconciliationFinishedInstance ([string]$review.InstanceStatus))) {
+		return 'The instance is not finished with an applied Deny.'
 	}
 	if (-not (Test-ReconciliationDirectScope $review.InstanceScope $review.GroupId)) {
 		return 'The review is not an identifiable direct group membership review.'
@@ -309,10 +346,11 @@ function Get-ReconciliationConflictIssue {
 	foreach ($other in @($Conflicts.Records["$($review.GroupId)/$($review.UserId)"])) {
 		if (-not $other) { continue }
 		if ($other.ReviewId -eq $review.ReviewId -and $other.InstanceId -eq $review.InstanceId -and $other.DecisionId -eq $review.DecisionId) { continue }
-		if ($other.InstanceStatus -eq 'Completed' -and $other.Decision -eq 'Deny' -and $other.ApplyResult -eq 'AppliedSuccessfully') { continue }
+		if ((Test-ReconciliationFinishedInstance ([string]$other.InstanceStatus)) -and
+			$other.Decision -eq 'Deny' -and $other.ApplyResult -eq 'AppliedSuccessfully') { continue }
 		$otherTime = [datetimeoffset]::MinValue
 		$otherApplied = [datetimeoffset]::MinValue
-		if ($other.InstanceStatus -ne 'Completed' -or -not $hasReviewedTime -or
+		if (-not (Test-ReconciliationFinishedInstance ([string]$other.InstanceStatus)) -or -not $hasReviewedTime -or
 			-not [datetimeoffset]::TryParse($other.ReviewedAt, [ref]$otherTime) -or $otherTime -ge $reviewed -or
 			-not $hasAppliedTime -or -not [datetimeoffset]::TryParse($other.AppliedAt, [ref]$otherApplied) -or $otherApplied -ge $applied) {
 			return 'Another review has a conflicting, later or unresolved decision for this user and group.'
@@ -468,15 +506,18 @@ foreach ($definition in $definitions) {
 		$instanceUri = "$definitionUri/instances/$([uri]::EscapeDataString([string]$instance.id))"
 		foreach ($decision in @(Get-ReconciliationReviewSnapshot "$instanceUri/decisions")) {
 			if (-not $decision.id -or -not $decision.decision) { throw 'A review decision has no ID or decision; no report was produced.' }
-			if ($decision.decision -notin @('Deny', 'NotReviewed', 'DontKnow')) { continue }
+			if ($decision.decision -ne 'Deny') { continue }
 			$ids = Get-ReconciliationDecisionIds $decision $instance.scope
 			$groupId = $ids.GroupId
 			$userId = $ids.UserId
 			if (-not $groupId -or -not $userId) {
+				$scopeQuery = [string]$instance.scope.query
+				if (-not $groupId -and (Test-ReconciliationNonGroupDecision $decision $instance.scope)) { continue }
 				$issues.Add([pscustomobject]@{
 					ReviewId = $definition.id; InstanceId = $instance.id; DecisionId = $decision.id
 					Reason = 'Cannot identify both a group and a user from the decision or direct review scope; inspect manually.'
-					Decision = $decision.decision; ResourceLink = $decision.resourceLink; PrincipalLink = $decision.principalLink
+					Decision = $decision.decision; ApplyResult = $decision.applyResult; MissingGroup = (-not $groupId); MissingUser = (-not $userId)
+					ScopeQuery = $scopeQuery; ResourceLink = $decision.resourceLink; PrincipalLink = $decision.principalLink
 				})
 				continue
 			}
@@ -654,6 +695,11 @@ try {
 	try { $writer.Write($json) } finally { $writer.Dispose() }
 } finally { $stream.Dispose() }
 Write-Host "Inventory report saved to $fullPath. $($rows.Count) result(s); $($issues.Count) unidentified decision(s); $($packageIssues.Count) package issue(s)."
+if ($issues.Count) {
+	$missingGroups = @($issues | Where-Object MissingGroup).Count
+	$missingUsers = @($issues | Where-Object MissingUser).Count
+	Write-Warning "Unidentified Deny decisions: $missingGroups without a group, $missingUsers without a user (counts can overlap). See the JSON report."
+}
 if ($selectionPath) {
 	$csvLines = if ($preliminary.Count) { @($preliminary | ConvertTo-Csv -NoTypeInformation) } else { @('"TenantId","AssignmentId","PackageName","UserName","PackageId","UserId","GroupId","ReviewId","InstanceId","DecisionId","ReviewedAt","AppliedAt"') }
 	$selectionStream = [System.IO.File]::Open($selectionPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)

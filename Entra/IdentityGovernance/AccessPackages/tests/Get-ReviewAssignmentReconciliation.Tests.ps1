@@ -41,7 +41,7 @@ Describe 'Review assignment reconciliation' {
 			Assignments = @(@{ id = 'assignment-1'; state = 'delivered'; target = @{ objectId = $script:userId } })
 			Requests = @(@{ id = 'request-1'; requestType = 'adminAdd'; state = 'delivered'; createdDateTime = '2026-01-02T00:00:00Z'; assignment = @{ id = 'assignment-1'; target = @{ objectId = $script:userId } } })
 			Package = @{ id = 'package-1'; displayName = 'Package'; createdDateTime = '2026-01-02T00:00:00Z'; catalog = @{ id = $script:catalog } }
-			ExtraDefinitions = @(); OtherDecisions = @(); OtherStatus = 'Completed'; LiveRoles = $null; LiveDecision = $null; LiveAssignments = $null
+			ExtraDefinitions = @(); OtherDecisions = @(); OtherStatus = 'Completed'; OtherScope = $null; LiveRoles = $null; LiveDecision = $null; LiveAssignments = $null
 			ExtraPackages = @(); OtherPackageRoles = @()
 			Broken = $false; NextPage = $null; FailPost = $false; ResponseState = 'submitted'
 			Posts = [System.Collections.Generic.List[object]]::new()
@@ -73,7 +73,10 @@ Describe 'Review assignment reconciliation' {
 					if ($fixture.Broken) { return @{} }
 					return @{ value = $fixture.Decisions }
 				}
-				'/definitions/review-2/instances$' { return @{ value = @(@{ id = 'instance-2'; status = $fixture.OtherStatus; scope = $fixture.Instance.scope }) } }
+				'/definitions/review-2/instances$' {
+					$scope = if ($null -ne $fixture.OtherScope) { $fixture.OtherScope } else { $fixture.Instance.scope }
+					return @{ value = @(@{ id = 'instance-2'; status = $fixture.OtherStatus; scope = $scope }) }
+				}
 				'/instances/instance-2/decisions$' { return @{ value = $fixture.OtherDecisions } }
 				'/accessPackages\?\$filter=.*&\$expand=catalog$' { return @{ value = @($fixture.Package) + $fixture.ExtraPackages } }
 				'/accessPackages/package-1\?\$expand=catalog,' {
@@ -135,6 +138,36 @@ Describe 'Review assignment reconciliation' {
 		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
 		$report.Results.Count | Should -Be 0
 		$report.UnmatchedDecisions.Count | Should -Be 1
+		$report.UnmatchedDecisions[0].MissingGroup | Should -BeTrue
+		$report.UnmatchedDecisions[0].MissingUser | Should -BeFalse
+	}
+
+	It 'ignores explicit application denials instead of reporting them as unknown group decisions' {
+		$script:fixture.Decisions[0].resourceLink = $null
+		$script:fixture.Decisions[0].resource = @{ type = 'ServicePrincipal'; id = '55555555-5555-5555-5555-555555555555' }
+		$script:fixture.Instance.scope = @{}
+		Invoke-Report $script:reportPath
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnmatchedDecisions.Count | Should -Be 0
+		$report.PreliminaryCandidateCount | Should -Be 0
+	}
+
+	It 'does not infer a group from a conflicting structured resource' {
+		$script:fixture.Decisions[0].resourceLink = $null
+		$script:fixture.Decisions[0].resource = @{ type = 'Group'; id = '55555555-5555-5555-5555-555555555555' }
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnmatchedDecisions.Count | Should -Be 1
+	}
+
+	It 'does not infer group access from an application resource with a group scope' {
+		$script:fixture.Decisions[0].resourceLink = $null
+		$script:fixture.Decisions[0].resource = @{ type = 'ServicePrincipal'; id = '55555555-5555-5555-5555-555555555555' }
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnmatchedDecisions.Count | Should -Be 1
 	}
 
 	It 'uses the direct group scope and typed user when decision links are absent' {
@@ -145,6 +178,85 @@ Describe 'Review assignment reconciliation' {
 		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
 		$report.PreliminaryCandidateCount | Should -Be 1
 		(Import-Csv -LiteralPath $report.PreliminarySelectionPath).UserId | Should -Be $script:userId
+	}
+
+	It 'matches the filtered instance scope and Applied status shown in Graph examples' {
+		$script:fixture.Instance.scope.query = "/v1.0/groups/$script:group/members/microsoft.graph.user/?`$count=true&`$filter=(userType eq 'Guest')"
+		$script:fixture.Instance.status = 'Applied'
+		$script:fixture.Decisions[0].resourceLink = $null
+		$script:fixture.Decisions[0].principal.'@odata.type' = '#microsoft.graph.userIdentity'
+		$script:fixture.Requests = @()
+		Invoke-Report $script:reportPath
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnmatchedDecisions.Count | Should -Be 0
+		$report.PreliminaryCandidateCount | Should -Be 1
+		(Import-Csv -LiteralPath $report.PreliminarySelectionPath).AssignmentId | Should -Be 'assignment-1'
+		$script:fixture.Posts.Count | Should -Be 0
+	}
+
+	It 'removes an applied denial with a filtered direct group scope in one run' {
+		$script:fixture.Instance.scope.query = "/v1.0/groups/$script:group/members/microsoft.graph.user/?`$count=true&`$filter=(userType eq 'Guest')"
+		$script:fixture.Instance.status = 'Applied'
+		$script:fixture.Decisions[0].resourceLink = $null
+		$script:fixture.Requests = @()
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 1
+		$script:fixture.Posts[0].assignment.id | Should -Be 'assignment-1'
+	}
+
+	It 'matches a relative direct-members query with an explicit group query root' {
+		$script:fixture.Instance.scope = @{ query = "./members/microsoft.graph.user/?`$filter=(userType eq 'Guest')"
+			queryRoot = "/v1.0/groups/$script:group"; queryType = 'MicrosoftGraph' }
+		$script:fixture.Instance.status = 'Applied'
+		$script:fixture.Decisions[0].resourceLink = $null
+		$script:fixture.Requests = @()
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 1
+		$script:fixture.Posts[0].assignment.id | Should -Be 'assignment-1'
+	}
+
+	It 'does not infer a group from a relative query with a generic group root' {
+		$script:fixture.Instance.scope = @{ query = "./members/microsoft.graph.user/?`$filter=(userType eq 'Guest')"
+			queryRoot = '/v1.0/groups'; queryType = 'MicrosoftGraph' }
+		$script:fixture.Decisions[0].resourceLink = $null
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnmatchedDecisions.Count | Should -Be 1
+	}
+
+	It 'does not infer a direct group review from a filtered transitive-members scope' {
+		$script:fixture.Instance.scope.query = "/v1.0/groups/$script:group/transitiveMembers/microsoft.graph.user/?`$filter=(userType eq 'Guest')"
+		$script:fixture.Decisions[0].resourceLink = $null
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnmatchedDecisions.Count | Should -Be 1
+	}
+
+	It 'does not remove an assignment when the decision group conflicts with the instance scope' {
+		$other = '44444444-4444-4444-4444-444444444444'
+		$script:fixture.Instance.scope.query = "/v1.0/groups/$other/members/microsoft.graph.user/?`$count=true"
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		@((Read-Audit) | Where-Object Type -EQ 'Skipped')[0].Reason | Should -Match 'direct group membership'
+	}
+
+	It 'does not remove an assignment when a review is still in progress' {
+		$script:fixture.Instance.status = 'InProgress'
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		@((Read-Audit) | Where-Object Type -EQ 'Skipped')[0].Reason | Should -Match 'finished with an applied Deny'
+	}
+
+	It 'does not report other decisions as unidentified denials' {
+		$script:fixture.Decisions[0].decision = 'NotReviewed'
+		$script:fixture.Decisions[0].resourceLink = $null
+		$script:fixture.Instance.scope = @{}
+		Invoke-Report $script:reportPath
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnmatchedDecisions.Count | Should -Be 0
+		$report.PreliminaryCandidateCount | Should -Be 0
 	}
 
 	It 'does not infer an untyped principal when the user link is missing' {
@@ -334,7 +446,8 @@ Describe 'Review assignment reconciliation' {
 		Mock Write-Host {}
 		Mock Write-Warning {}
 		$secondUser = '44444444-4444-4444-4444-444444444444'
-		$script:fixture.Decisions[0].decision = 'NotReviewed'
+		$script:fixture.Decisions[0].decision = 'Deny'
+		$script:fixture.Decisions[0].applyResult = 'New'
 		$script:fixture.Decisions += @{ id = 'decision-2'; decision = 'Deny'; applyResult = 'AppliedSuccessfully'
 			principalLink = "$script:base/users/$secondUser"; resourceLink = "$script:base/groups/$script:group"
 			principal = @{ id = $secondUser }; reviewedDateTime = '2026-01-02T12:00:00Z' }
@@ -387,6 +500,39 @@ Describe 'Review assignment reconciliation' {
 		Invoke-Approval -Apply
 		$script:fixture.Posts.Count | Should -Be 0
 		@((Read-Audit) | Where-Object Type -EQ 'Skipped')[0].Reason | Should -Match 'conflicting, later or unresolved'
+	}
+
+	It 'also detects conflicting approvals on Applied review instances' {
+		$script:fixture.Instance.status = 'Applied'
+		$script:fixture.OtherStatus = 'Applied'
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherDecisions = @(@{ id = 'other'; decision = 'Approve'; reviewedDateTime = '2026-01-03T00:00:00Z'
+			principalLink = "$script:base/users/$script:userId"; resourceLink = "$script:base/groups/$script:group"
+			principal = @{ id = $script:userId } })
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		@((Read-Audit) | Where-Object Type -EQ 'Skipped')[0].Reason | Should -Match 'conflicting, later or unresolved'
+	}
+
+	It 'does not let an unrelated typed application review block group remediation' {
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Application review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'app-decision'; decision = 'Deny'; resource = @{ type = 'ServicePrincipal'; id = '55555555-5555-5555-5555-555555555555' }
+			principalLink = "$script:base/users/$script:userId"; principal = @{ id = $script:userId } })
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 1
+	}
+
+	It 'does not ignore contradictory group and application evidence in another review' {
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Application review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'other'; decision = 'Approve'
+			resourceLink = "$script:base/groups/$script:group"
+			resource = @{ type = 'ServicePrincipal'; id = '55555555-5555-5555-5555-555555555555' }
+			principalLink = "$script:base/users/$script:userId"; principal = @{ id = $script:userId } })
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		@((Read-Audit) | Where-Object Type -EQ 'Skipped')[0].Reason | Should -Match 'conflict checking is incomplete'
 	}
 
 	It 'reports a later approval as a manual case in the initial preview' {
