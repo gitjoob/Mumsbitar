@@ -29,6 +29,26 @@ BeforeAll {
 		& $script:path -CatalogId $script:catalog -AccessPackageId $script:targetPackageId `
 			-ReviewId $script:targetReviewId -GroupId $script:group -ReportPath $script:reportPath
 	}
+	function New-CandidateCsv {
+		$rows = @(foreach ($assignment in $script:fixture.Assignments) {
+			$decision = @($script:fixture.Decisions | Where-Object { $_.principal.id -eq $assignment.target.objectId })[0]
+			[pscustomobject]@{
+				TenantId = 'tenant'; AssignmentId = $assignment.id; PackageId = $script:fixture.Package.id
+				UserId = $assignment.target.objectId; GroupId = $script:group; ReviewId = 'review-1'
+				InstanceId = 'instance-1'; DecisionId = $decision.id
+				ReviewedAt = [string]$decision.reviewedDateTime; AppliedAt = [string]$decision.appliedDateTime
+			}
+		})
+		$path = Join-Path $TestDrive "$([guid]::NewGuid()).candidates.csv"
+		$rows | Export-Csv -LiteralPath $path -NoTypeInformation
+		$path
+	}
+	function Invoke-CsvRemediation {
+		param([string]$Csv, [switch]$Apply, [switch]$Preview)
+		& $script:path -CatalogId $script:catalog -InputCsv $Csv `
+			-ReportPath $script:reportPath -AuditPath $script:auditPath `
+			-Remediate -WhatIf:($Preview -or -not $Apply) -Confirm:$false
+	}
 }
 
 Describe 'Review assignment reconciliation' {
@@ -222,6 +242,141 @@ Describe 'Review assignment reconciliation' {
 		Invoke-Approval -Apply
 		$script:fixture.Posts.Count | Should -Be 1
 		$script:fixture.Posts[0].assignment.id | Should -Be 'assignment-1'
+	}
+
+	It 'reuses a real preview CSV without repeating the inventory or tenant-wide conflict scan' {
+		Invoke-Report $script:reportPath
+		$sourceReport = $script:reportPath
+		$sourceCsv = "$sourceReport.candidates.csv"
+		$original = Get-Content -LiteralPath $sourceCsv -Raw
+		$script:reportPath = Join-Path $TestDrive "$([guid]::NewGuid()).json"
+		Invoke-CsvRemediation -Csv $sourceCsv -Apply
+		$script:fixture.Posts.Count | Should -Be 1
+		$script:fixture.Posts[0].assignment.id | Should -Be 'assignment-1'
+		(Get-Content -LiteralPath $sourceCsv -Raw) | Should -Be $original
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.Mode | Should -Be 'CsvSelection'
+		$report.ConflictCheckPerformed | Should -BeFalse
+		@((Read-Audit) | Where-Object Type -EQ 'Started')[0].SourceCsv | Should -Be $sourceCsv
+		Should -Invoke Invoke-MgGraphRequest -Times 1 -ParameterFilter { $Uri -match '/accessReviews/definitions$' }
+		Should -Invoke Invoke-MgGraphRequest -Times 1 -ParameterFilter { $Uri -match '/definitions/review-1/instances$' }
+	}
+
+	It 'revalidates CSV selections with WhatIf without any inventory scan or writes' {
+		$csv = New-CandidateCsv
+		Invoke-CsvRemediation -Csv $csv -Preview
+		$script:fixture.Posts.Count | Should -Be 0
+		@((Read-Audit) | Where-Object Type -EQ 'Preview').Count | Should -Be 1
+		Should -Invoke Invoke-MgGraphRequest -Times 0 -ParameterFilter {
+			$Method -ne 'GET' -or $Uri -match '/accessReviews/definitions$|/definitions/[^/]+/instances$|/instances/[^/]+/decisions$|/accessPackages\?'
+		}
+	}
+
+	It 'supports read-only CSV revalidation without applying a new default lookback window' {
+		$csv = New-CandidateCsv
+		& $script:path -CatalogId $script:catalog -InputCsv $csv -ReportPath $script:reportPath
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.Results[0].Reason | Should -Match '^Revalidated CSV match'
+		$script:fixture.Posts.Count | Should -Be 0
+		Test-Path -LiteralPath "$script:reportPath.candidates.csv" | Should -BeFalse
+	}
+
+	It 'still respects an explicit review window when processing CSV selections' {
+		$csv = New-CandidateCsv
+		& $script:path -CatalogId $script:catalog -InputCsv $csv -ReportPath $script:reportPath `
+			-AuditPath $script:auditPath -Remediate -Confirm:$false `
+			-ReviewStartedFrom '2026-01-01T00:00:00Z' -ReviewStartedBefore '2026-01-04T00:00:00Z'
+		$script:fixture.Posts.Count | Should -Be 0
+		@((Read-Audit) | Where-Object Type -EQ 'Skipped')[0].Reason | Should -Match 'outside the chosen window'
+	}
+
+	It 'rejects an empty candidate CSV instead of implying there is nothing to remediate' {
+		$csv = New-CandidateCsv
+		(Get-Content -LiteralPath $csv -First 1) | Set-Content -LiteralPath $csv
+		{ Invoke-CsvRemediation -Csv $csv -Apply } | Should -Throw '*contains no candidates*'
+		$script:fixture.Posts.Count | Should -Be 0
+	}
+
+	It 'skips a CSV selection when fresh evidence no longer permits removal' -TestCases @(
+		@{ Change = 'approval'; Reason = 'applied Deny' }
+		@{ Change = 'expired'; Reason = 'delivered assignment' }
+		@{ Change = 'target'; Reason = 'directory user' }
+		@{ Change = 'roles'; Reason = 'exactly one matching' }
+		@{ Change = 'pending'; Reason = 'pending or unresolved' }
+	) {
+		param($Change, $Reason)
+		$csv = New-CandidateCsv
+		switch ($Change) {
+			'approval' { $script:fixture.Decisions[0].decision = 'Approve' }
+			'expired' { $script:fixture.Assignments[0].state = 'expired' }
+			'target' { $script:fixture.Assignments[0].target.objectId = '66666666-6666-6666-6666-666666666666' }
+			'roles' { $script:fixture.Roles += $script:fixture.Roles[0] }
+			'pending' {
+				$script:fixture.Requests = @(@{ id = 'pending'; requestType = 'adminRemove'; state = 'submitted'
+					assignment = @{ id = 'assignment-1'; target = @{ objectId = $script:userId } } })
+			}
+		}
+		Invoke-CsvRemediation -Csv $csv -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		@((Read-Audit) | Where-Object Type -EQ 'Skipped')[0].Reason | Should -Match $Reason
+	}
+
+	It 'rejects invalid CSV selections before submitting any removals' -TestCases @(
+		@{ Invalid = 'tenant'; Message = 'different tenant' }
+		@{ Invalid = 'column'; Message = 'missing column' }
+		@{ Invalid = 'duplicate'; Message = 'duplicate assignment' }
+		@{ Invalid = 'timestamp'; Message = 'invalid*timestamp' }
+	) {
+		param($Invalid, $Message)
+		$csv = New-CandidateCsv
+		$items = @(Import-Csv -LiteralPath $csv)
+		switch ($Invalid) {
+			'tenant' { $items[0].TenantId = 'another-tenant' }
+			'column' { $items = @($items | Select-Object -Property * -ExcludeProperty GroupId) }
+			'duplicate' { $items += $items[0] }
+			'timestamp' { $items[0].ReviewedAt = 'not-a-date' }
+		}
+		$items | Export-Csv -LiteralPath $csv -NoTypeInformation
+		{ Invoke-CsvRemediation -Csv $csv -Apply } | Should -Throw "*$Message*"
+		$script:fixture.Posts.Count | Should -Be 0
+	}
+
+	It 'round-trips spreadsheet escaping without changing the assignment removed from CSV' {
+		$script:fixture.Assignments[0].id = '-assignment-1'
+		$csv = New-CandidateCsv
+		$item = Import-Csv -LiteralPath $csv
+		$item.AssignmentId = "'-assignment-1"
+		$item | Export-Csv -LiteralPath $csv -NoTypeInformation
+		Invoke-CsvRemediation -Csv $csv -Apply
+		$script:fixture.Posts[0].assignment.id | Should -Be '-assignment-1'
+	}
+
+	It 'revalidates every CSV row while caching package-level reads' {
+		$script:fixture.Requests = @()
+		foreach ($n in 2..10) {
+			$user = ([guid]::NewGuid()).ToString()
+			$script:fixture.Decisions += @{ id = "decision-$n"; decision = 'Deny'; applyResult = 'AppliedSuccessfully'
+				principalLink = "$script:base/users/$user"; resourceLink = "$script:base/groups/$script:group"
+				principal = @{ id = $user }; reviewedDateTime = '2026-01-02T12:00:00Z' }
+			$script:fixture.Assignments += @{ id = "assignment-$n"; state = 'delivered'; target = @{ objectId = $user } }
+		}
+		$csv = New-CandidateCsv
+		Invoke-CsvRemediation -Csv $csv -Apply
+		$script:fixture.Posts.Count | Should -Be 10
+		Should -Invoke Invoke-MgGraphRequest -Times 1 -ParameterFilter { $Uri -match '/accessPackages/package-1\?\$expand=catalog,' }
+		Should -Invoke Invoke-MgGraphRequest -Times 1 -ParameterFilter { $Uri -match '/assignments\?' }
+		Should -Invoke Invoke-MgGraphRequest -Times 1 -ParameterFilter { $Method -eq 'GET' -and $Uri -match '/assignmentRequests\?' }
+		Should -Invoke Invoke-MgGraphRequest -Times 10 -ParameterFilter { $Uri -match '/decisions/decision-[^/]+$' }
+		Should -Invoke Invoke-MgGraphRequest -Times 10 -ParameterFilter { $Uri -match '/assignments/assignment-[^?]+\?' }
+	}
+
+	It 'stops CSV remediation and audits an uncertain POST without retrying' {
+		$csv = New-CandidateCsv
+		$script:fixture.FailPost = $true
+		{ Invoke-CsvRemediation -Csv $csv -Apply } | Should -Throw '*outcome is unknown*'
+		$script:fixture.Posts.Count | Should -Be 1
+		@((Read-Audit) | Where-Object Type -EQ 'Unknown').Count | Should -Be 1
+		@((Read-Audit) | Where-Object Type -EQ 'Submitted').Count | Should -Be 0
 	}
 
 	It 'sanitizes CSV values without changing the assignment ID used for removal' {

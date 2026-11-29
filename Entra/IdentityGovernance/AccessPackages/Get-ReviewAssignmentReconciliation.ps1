@@ -23,6 +23,14 @@ diagnostic JSON report, not a removal candidate CSV. Other reviews and pending
 requests are not checked, so these matches are not authorization to remove.
 This mode cannot be combined with -Remediate.
 
+Use -InputCsv with a previously generated candidates CSV to skip the inventory
+and tenant-wide conflict scan. Without -Remediate, listed assignments are
+revalidated read-only. With -Remediate, each selected decision, assignment,
+package and pending requests are checked before submission; -WhatIf previews
+those checks without removing anything. New conflicting reviews or instances
+elsewhere are NOT checked in CSV mode. Keep backfill and reviews paused.
+CSV mode does not apply the default lookback; explicit review windows still apply.
+
 Pause backfill, reviews and other changes until remediation finishes, and run
 only one remediation at a time. Graph cannot lock these objects against
 concurrent changes. Review and package data is reused during a run to avoid
@@ -45,6 +53,9 @@ permissions for remediation. Preview accepts EntitlementManagement.Read.All.
 Connect-MgGraph -Scopes 'AccessReview.Read.All','EntitlementManagement.ReadWrite.All','RoleManagement.Read.Directory'
 .\Get-ReviewAssignmentReconciliation.ps1 -CatalogId '<catalog ID>' -Remediate
 # Add -WhatIf to preview without submitting removals.
+.EXAMPLE
+.\Get-ReviewAssignmentReconciliation.ps1 -CatalogId '<catalog ID>' -InputCsv '.\reports\reconciliation.json.candidates.csv' -Remediate
+# Reuses the selection; does not repeat the tenant-wide conflict scan.
 #>
 [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium', DefaultParameterSetName = 'Catalog')]
 param(
@@ -52,13 +63,14 @@ param(
 	[Parameter(Mandatory, ParameterSetName = 'Targeted')][guid]$AccessPackageId,
 	[Parameter(Mandatory, ParameterSetName = 'Targeted')][guid]$ReviewId,
 	[Parameter(Mandatory, ParameterSetName = 'Targeted')][Alias('GroupId')][guid]$TargetGroupId,
+	[Parameter(Mandatory, ParameterSetName = 'Csv')][ValidateNotNullOrEmpty()][string]$InputCsv,
 	[ValidateRange(1, 36500)][int]$LookbackDays = 30,
 	[string]$ReviewPrefix = '',
 	[datetimeoffset]$ReviewStartedFrom,
 	[datetimeoffset]$ReviewStartedBefore,
 	[ValidateNotNullOrEmpty()][string]$ReportPath = (Join-Path (Get-Location).Path "reconciliation-$([datetime]::UtcNow.ToString('yyyyMMddTHHmmssfff'))-$([guid]::NewGuid().ToString('N')).json"),
 	[string]$AuditPath,
-	[Parameter(ParameterSetName = 'Catalog')][switch]$Remediate
+	[Parameter(ParameterSetName = 'Catalog')][Parameter(ParameterSetName = 'Csv')][switch]$Remediate
 )
 
 $ErrorActionPreference = 'Stop'
@@ -76,6 +88,9 @@ if ($CatalogId -eq [guid]::Empty -or $ReviewStartedFrom -ge $ReviewStartedBefore
 if ($PSCmdlet.ParameterSetName -eq 'Targeted' -and
 	($AccessPackageId -eq [guid]::Empty -or $ReviewId -eq [guid]::Empty -or $TargetGroupId -eq [guid]::Empty)) {
 	throw 'Supply non-empty access package, review and group IDs for the targeted test.'
+}
+if ($InputCsv -and -not (Test-Path -LiteralPath $InputCsv -PathType Leaf)) {
+	throw 'The input candidates CSV does not exist.'
 }
 if (Test-Path -LiteralPath $ReportPath) { throw 'The report path already exists; choose a new file.' }
 if ($Remediate -and -not $AuditPath) {
@@ -422,8 +437,10 @@ function Get-ReconciliationConflictIssue {
 function Get-ReconciliationLiveIssue {
 	param($Row, $Conflicts)
 	$review = $Row.Review
-	$issue = Get-ReconciliationConflictIssue $Row $Conflicts
-	if ($issue) { return $issue }
+	if (-not $InputCsv) {
+		$issue = Get-ReconciliationConflictIssue $Row $Conflicts
+		if ($issue) { return $issue }
+	}
 	$reviewed = [datetimeoffset]::MinValue
 	$hasReviewedTime = [datetimeoffset]::TryParse([string]$review.ReviewedAt, [ref]$reviewed)
 	$applied = [datetimeoffset]::MinValue
@@ -439,11 +456,13 @@ function Get-ReconciliationLiveIssue {
 		return 'Review identity or prefix changed after the inventory.'
 	}
 	$instanceStart = Get-ReconciliationTime $instance.startDateTime 'review instance start'
-	if ($instanceStart -ge $ReviewStartedBefore) { return 'Review instance is outside the chosen window.' }
+	if ((-not $InputCsv -or $explicitReviewWindow) -and $instanceStart -ge $ReviewStartedBefore) {
+		return 'Review instance is outside the chosen window.'
+	}
 	if ($explicitReviewWindow) {
 		if ($instanceStart -lt $ReviewStartedFrom) { return 'Review instance is outside the chosen window.' }
 	}
-	else {
+	elseif (-not $InputCsv) {
 		$instanceEnd = Get-ReconciliationTime $instance.endDateTime 'review instance end'
 		if ($instanceEnd -lt $ReviewStartedFrom) { return 'Review instance is outside the chosen window.' }
 	}
@@ -531,6 +550,43 @@ function Write-ReconciliationReport {
 		$writer = [System.IO.StreamWriter]::new($stream, [System.Text.UTF8Encoding]::new($false))
 		try { $writer.Write($json) } finally { $writer.Dispose() }
 	} finally { $stream.Dispose() }
+}
+
+function Import-ReconciliationCandidates {
+	$items = @(Import-Csv -LiteralPath $InputCsv)
+	if (-not $items.Count) { throw 'The input CSV contains no candidates; no removals can be submitted.' }
+	$required = @('TenantId', 'AssignmentId', 'PackageId', 'UserId', 'GroupId', 'ReviewId', 'InstanceId', 'DecisionId', 'ReviewedAt', 'AppliedAt')
+	foreach ($column in $required) {
+		if ($column -notin $items[0].PSObject.Properties.Name) { throw "The input CSV is missing column '$column'." }
+	}
+	$seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+	foreach ($item in $items) {
+		foreach ($column in $required) {
+			if ([string]$item.$column -match "^'\s*[=+\-@]") { $item.$column = ([string]$item.$column).Substring(1) }
+			if ($column -notin @('ReviewedAt', 'AppliedAt') -and [string]::IsNullOrWhiteSpace([string]$item.$column)) {
+				throw "An input CSV row has an empty '$column'."
+			}
+		}
+		if ($item.TenantId -ne [string]$context.TenantId) { throw 'The input CSV belongs to a different tenant.' }
+		if (-not $seen.Add([string]$item.AssignmentId)) { throw "The input CSV contains duplicate assignment '$($item.AssignmentId)'." }
+		foreach ($column in @('ReviewedAt', 'AppliedAt')) {
+			$time = [datetimeoffset]::MinValue
+			if ($item.$column -and -not [datetimeoffset]::TryParse([string]$item.$column, [ref]$time)) {
+				throw "An input CSV row has an invalid '$column' timestamp."
+			}
+		}
+	}
+	foreach ($item in $items) {
+		[pscustomobject]@{
+			PackageId = [string]$item.PackageId; Assignment = [pscustomobject]@{ Id = [string]$item.AssignmentId }
+			Review = [pscustomobject]@{
+				UserId = [string]$item.UserId; GroupId = [string]$item.GroupId; ReviewId = [string]$item.ReviewId
+				InstanceId = [string]$item.InstanceId; DecisionId = [string]$item.DecisionId
+				ReviewedAt = [string]$item.ReviewedAt; AppliedAt = [string]$item.AppliedAt
+			}
+			Reason = 'CSV selection; not yet revalidated.'
+		}
+	}
 }
 
 function Invoke-ReconciliationTargetedCheck {
@@ -626,9 +682,46 @@ if ($PSCmdlet.ParameterSetName -eq 'Targeted') {
 	Invoke-ReconciliationTargetedCheck
 	return
 }
-Write-Host "Catalog: $CatalogId (all packages). Reviews overlapping $($ReviewStartedFrom.ToString('o')) through $($ReviewStartedBefore.ToString('o'))."
 Write-Warning 'Pause backfill, review decisions and other assignment or package changes until remediation finishes.'
 $started = [datetimeoffset]::UtcNow
+if ($InputCsv) {
+	Show-ReconciliationProgress 'Loading existing CSV selection' -Force
+	$candidates = @(Import-ReconciliationCandidates)
+	$rowsByAssignment = @{}
+	$candidateIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+	$conflicts = $null
+	foreach ($candidate in $candidates) {
+		$rowsByAssignment[$candidate.Assignment.Id] = @($candidate)
+		$null = $candidateIds.Add($candidate.Assignment.Id)
+	}
+	Write-Host "Loaded $($candidates.Count) selected assignment(s) from $InputCsv."
+	Write-Warning 'CSV mode skips the inventory and tenant-wide conflict scan. New conflicting reviews or instances elsewhere will not be detected.'
+	if (-not $Remediate) {
+		$index = 0
+		foreach ($candidate in $candidates) {
+			$index++
+			Show-ReconciliationProgress 'Revalidating CSV selections read-only' $index $candidates.Count
+			$reason = Get-ReconciliationLiveIssue $candidate $conflicts
+			$candidate.Reason = if ($reason) { $reason } else { 'Revalidated CSV match; tenant-wide conflicts not rechecked.' }
+		}
+	}
+	$fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ReportPath)
+	Write-ReconciliationReport $fullPath ([ordered]@{
+		SchemaVersion = 1; Mode = 'CsvSelection'; TenantId = [string]$context.TenantId; CatalogId = $CatalogId.ToString()
+		SourceCsv = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InputCsv)
+		StartedAt = $started.ToString('o'); FinishedAt = [datetimeoffset]::UtcNow.ToString('o')
+		SelectedCount = $candidates.Count; ConflictCheckPerformed = $false; Results = $candidates
+		Limitations = @('The previous CSV selection is reused; the tenant-wide conflict scan is not repeated.', 'New conflicting reviews or instances elsewhere are not detected.', 'For remediation, consult the audit for revalidation and request outcomes.')
+	})
+	Write-Host "CSV selection report saved to $fullPath."
+	if (-not $Remediate) {
+		foreach ($group in @($candidates | Group-Object Reason | Sort-Object Count -Descending)) {
+			Write-Host "  $($group.Count): $($group.Name)"
+		}
+	}
+}
+else {
+Write-Host "Catalog: $CatalogId (all packages). Reviews overlapping $($ReviewStartedFrom.ToString('o')) through $($ReviewStartedBefore.ToString('o'))."
 $issues = [System.Collections.Generic.List[object]]::new()
 $groupPrincipalDecisions = [System.Collections.Generic.List[object]]::new()
 $packageIssues = [System.Collections.Generic.List[object]]::new()
@@ -917,6 +1010,7 @@ if (-not $preliminary.Count) {
 if (-not $matchingDefinitions -or -not $packagesInWindow) {
 	Write-Warning "Scope returned $matchingDefinitions matching review definition(s) and $packagesInWindow package(s). Check the scope and Graph visibility; an empty report does not prove there are no affected assignments."
 }
+}
 if ($Remediate) {
 	$auditFullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AuditPath)
 	$auditStream = [System.IO.File]::Open($auditFullPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::Read)
@@ -926,7 +1020,7 @@ if ($Remediate) {
 		try {
 			$baseAudit = @{ Timestamp = [datetimeoffset]::UtcNow.ToString('o'); Type = 'Started'
 				TenantId = [string]$context.TenantId; ReportPath = $fullPath; Mode = if ($Remediate -and -not $WhatIfPreference) { 'Remediate' } else { 'Preview' }
-				CandidateCount = $candidates.Count }
+				CandidateCount = $candidates.Count; SourceCsv = $InputCsv; ConflictCheckPerformed = [bool]$conflicts }
 			Write-ReconciliationAudit $auditWriter $auditStream $baseAudit
 			$skipped = 0
 			$skipReasons = @{}
