@@ -69,6 +69,10 @@ resources match the input and that it has exactly one matching `<name> - Request
 policy with a 365-day lifecycle. It submits one administrative request per
 eligible user, skipping users with an existing non-expired assignment or a
 pending add request. `Submitted` is not confirmation of delivery.
+Each run reads current direct group membership from Graph, not workbook member
+data. Recent membership changes may take time to appear. A removed assignment
+can be recreated if the user is still an eligible group member and no existing
+assignment or pending add request covers them; backfill does not check review decisions.
 
 If a group has been removed from the package, backfill stops and reports the
 package name and the group ID still present in the input. Verify the package's
@@ -194,9 +198,10 @@ the current root and descendants, and rechecks package coverage before creating
 that row. The refresh is read-only: it suppresses review-creation previews and
 routine nested output, but retains warnings and errors. No access reviews are
 created, including during a live package run.
-It does not backfill a skipped existing package in this workflow.
-Default backfill still applies to newly created packages, and only direct members
-of **every** included group qualify. The checks cannot prevent simultaneous
+Default backfill applies to newly created packages and existing same-name packages
+in the selected catalog, including discovery workbooks. Packages skipped only
+because another package covers their resources are not backfilled.
+Only direct members of **every** included group qualify. The checks cannot prevent simultaneous
 creation by another administrator; avoid concurrent runs. Large tenants may
 take significant time because coverage is refreshed for each candidate.
 

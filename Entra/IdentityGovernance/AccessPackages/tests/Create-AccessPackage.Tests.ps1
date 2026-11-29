@@ -601,6 +601,78 @@ Finance reporting - Edit reports,Edit financial reports.,$script:groupId,$script
 			Should -Invoke Invoke-MgGraphRequest -Times 0 -Exactly -ParameterFilter { $Uri -like '*/appRoleAssignments' }
 		}
 
+		It 'checks existing discovery package backfill without recreating the package or policy' -TestCases @(
+			@{ Preview = $false }
+			@{ Preview = $true }
+		) {
+			param($Preview)
+			$path = New-SingleGroupDiscoveryWorkbook
+			$script:graphFixture.ExistingPackage = $true
+			$pending = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
+			$script:graphFixture.DirectMembers[$script:groupId] = @(
+				[pscustomobject]@{ Id = $script:ownerId; UserType = 'Member' }
+				[pscustomobject]@{ Id = $script:fallbackId; UserType = 'Member' }
+				[pscustomobject]@{ Id = $pending; UserType = 'Member' }
+				[pscustomobject]@{ Id = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'; UserType = 'Guest' }
+			)
+			$script:graphFixture.Assignments = @(@{ state = 'delivered'; target = @{ objectId = $script:ownerId } })
+			$script:graphFixture.AssignmentRequests = @(@{
+				requestType = 'adminAdd'; state = 'submitted'; assignment = @{ target = @{ objectId = $pending } }
+			})
+			$result = & $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
+				-FallbackApproverIds $script:fallbackId -WhatIf:$Preview -Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Skipped'
+			$result.AssignmentsAlreadyCovered | Should -Be 2
+			if ($Preview) {
+				$result.AssignmentBackfill | Should -Be 'Preview'
+				$result.AssignmentsWouldSubmit | Should -Be 1
+				$script:graphFixture.Writes | Should -HaveCount 0
+			}
+			else {
+				$result.AssignmentBackfill | Should -Be 'Processed'
+				$result.AssignmentsSubmitted | Should -Be 1
+				$script:graphFixture.Writes | Should -HaveCount 1
+				$request = Get-PostedBody '/assignmentRequests'
+				$request.assignment.accessPackageId | Should -Be 'existing-package-id'
+				$request.assignment.targetId | Should -Be $script:fallbackId
+			}
+		}
+
+		It 'rereads live membership on a discovery rerun instead of restoring a user removed from the group' {
+			$path = New-SingleGroupDiscoveryWorkbook
+			$script:graphFixture.ExistingPackage = $true
+			$script:graphFixture.DirectMembers[$script:groupId] = @(
+				[pscustomobject]@{ Id = $script:ownerId; UserType = 'Member' }
+			)
+			$first = & $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
+				-FallbackApproverIds $script:fallbackId -Confirm:$false -WarningAction SilentlyContinue
+			$first.AssignmentsSubmitted | Should -Be 1
+			(Get-PostedBody '/assignmentRequests').assignment.targetId | Should -Be $script:ownerId
+			$script:graphFixture.Writes.Clear()
+			$script:graphFixture.DirectMembers[$script:groupId] = @(
+				[pscustomobject]@{ Id = $script:fallbackId; UserType = 'Member' }
+			)
+			$second = & $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
+				-FallbackApproverIds $script:fallbackId -Confirm:$false -WarningAction SilentlyContinue
+			$second.AssignmentsSubmitted | Should -Be 1
+			$script:graphFixture.Writes | Should -HaveCount 1
+			(Get-PostedBody '/assignmentRequests').assignment.targetId | Should -Be $script:fallbackId
+			Should -Invoke Get-MgGroupMemberAsUser -Exactly -Times 2 -ParameterFilter { $GroupId -eq $script:groupId }
+		}
+
+		It 'does not backfill an existing discovery package with extra group resources' {
+			$path = New-SingleGroupDiscoveryWorkbook
+			$script:graphFixture.ExistingPackage = $true
+			$script:graphFixture.PackageGroups += '77777777-7777-7777-7777-777777777777'
+			$result = & $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
+				-FallbackApproverIds $script:fallbackId -Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Skipped'
+			$result.AssignmentBackfill | Should -Be 'Failed'
+			$result.AssignmentBackfillError | Should -Match 'role outside'
+			$script:graphFixture.Writes | Should -HaveCount 0
+			Should -Invoke Get-MgGroupMemberAsUser -Times 0
+		}
+
 		It 'validates a nested single-group package against refreshed application discovery' {
 			Mock Get-MgContext { @{ AuthType = 'AppOnly'; Scopes = @('EntitlementManagement.ReadWrite.All', 'Group.ReadWrite.All', 'User.Read.All') } }
 			$path = New-DiscoveryWorkbookFixture -Shared

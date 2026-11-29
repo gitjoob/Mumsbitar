@@ -45,8 +45,10 @@ Each row produces a result object. The console shows approvers by stage for
 created and previewed packages, plus skipped/failed rows and a summary.
 WhatIf performs reads and validation but never writes to Microsoft Graph.
 Backfill of eligible direct group members under the 365-day Requests policy
-is enabled by default for new and existing packages. Set $CreateAssignments
-to $false in the script to disable it.
+is enabled by default for new and existing same-name packages, including
+discovery workbooks. Each run reads current group membership from Graph;
+recent changes may take time to appear. Set $CreateAssignments to $false
+in the script to disable it.
 .EXAMPLE
 .\Create-AccessPackage.ps1 -CsvPath '.\access-packages.csv' -CatalogName 'Business applications' -FallbackApproverIds '11111111-1111-1111-1111-111111111111' -WhatIf
 .EXAMPLE
@@ -967,7 +969,7 @@ foreach ($row in $rows) {
 	}
 
 	if ($CreateAssignments -and $result.Name -and -not $backfillNames.ContainsKey($result.Name) -and (
-		$result.Status -in 'Created', 'Would be created' -or (-not $isDiscoveryWorkbook -and $result.Status -eq 'Skipped' -and $result.AccessPackageId)
+		$result.Status -in 'Created', 'Would be created' -or ($result.Status -eq 'Skipped' -and $result.AccessPackageId)
 	)) {
 		$backfillNames[$result.Name] = $true
 		try {
