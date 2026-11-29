@@ -523,6 +523,104 @@ Describe 'Review assignment reconciliation' {
 		$script:fixture.Posts.Count | Should -Be 1
 	}
 
+	It 'reports an unknown resource for another user without blocking remediation' {
+		$otherUser = '44444444-4444-4444-4444-444444444444'
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'other'; decision = 'Approve'
+			principalLink = "$script:base/users/$otherUser"; principal = @{ id = $otherUser } })
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 1
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnidentifiedConflictDecisions.Count | Should -Be 1
+		$report.UnidentifiedConflictDecisions[0].UserId | Should -Be $otherUser
+		$report.UnknownConflictUserAndResource | Should -BeFalse
+	}
+
+	It 'blocks only the affected user when a conflicting resource is unknown' {
+		$otherUser = '44444444-4444-4444-4444-444444444444'
+		$otherDecision = $script:fixture.Decisions[0].Clone()
+		$otherDecision.id = 'decision-2'
+		$otherDecision.principalLink = "$script:base/users/$otherUser"
+		$otherDecision.principal = @{ id = $otherUser; displayName = 'Other' }
+		$script:fixture.Decisions += $otherDecision
+		$script:fixture.Assignments += @{ id = 'assignment-2'; state = 'delivered'; target = @{ objectId = $otherUser } }
+		$script:fixture.Requests = @()
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'other'; decision = 'Approve'
+			principalLink = "$script:base/users/$script:userId"; principal = @{ id = $script:userId } })
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 1
+		$script:fixture.Posts[0].assignment.id | Should -Be 'assignment-2'
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.PreliminaryCandidateCount | Should -Be 1
+		@($report.Results | Where-Object { $_.Assignment.Id -eq 'assignment-1' })[0].Reason | Should -Match 'unknown resource'
+		@((Read-Audit) | Where-Object Type -EQ 'Skipped')[0].Reason | Should -Match 'unknown resource'
+	}
+
+	It 'saves the report and blocks all candidates when both conflict user and resource are unknown' {
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'other'; decision = 'Approve' })
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnknownConflictUserAndResource | Should -BeTrue
+		$report.UnidentifiedConflictDecisions.Count | Should -Be 1
+		$report.PreliminaryCandidateCount | Should -Be 0
+		$report.Results[0].Reason | Should -Match 'unknown user and resource'
+		@((Read-Audit) | Where-Object Type -EQ 'Skipped')[0].Reason | Should -Match 'unknown user and resource'
+		@(Import-Csv -LiteralPath $report.PreliminarySelectionPath).Count | Should -Be 0
+	}
+
+	It 'saves a read-only report when a conflict has an unknown user and resource' {
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'other'; decision = 'Approve' })
+		Invoke-Report $script:reportPath
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.ConflictCheckPerformed | Should -BeTrue
+		$report.UnknownConflictUserAndResource | Should -BeTrue
+		$report.PreliminaryCandidateCount | Should -Be 0
+		Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -ne 'GET' } -Times 0
+	}
+
+	It 'does not block a candidate for an explicitly typed service principal with an unknown resource' {
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'other'; decision = 'Approve'
+			principal = @{ '@odata.type' = '#microsoft.graph.servicePrincipalIdentity'; id = '44444444-4444-4444-4444-444444444444' } })
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 1
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnidentifiedConflictDecisions.Count | Should -Be 0
+	}
+
+	It 'blocks candidates when unknown-resource principal evidence is contradictory' {
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'other'; decision = 'Approve'
+			principalLink = "$script:base/users/$script:userId"
+			principal = @{ '@odata.type' = '#microsoft.graph.servicePrincipalIdentity'; id = '44444444-4444-4444-4444-444444444444' } })
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnknownConflictUserAndResource | Should -BeTrue
+		$report.Results[0].Reason | Should -Match 'unknown user and resource'
+	}
+
+	It 'does not ignore a service principal identity that contradicts a candidate user ID' {
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'other'; decision = 'Approve'
+			principal = @{ '@odata.type' = '#microsoft.graph.servicePrincipalIdentity'; id = $script:userId } })
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnknownConflictUserAndResource | Should -BeTrue
+	}
+
 	It 'does not ignore contradictory group and application evidence in another review' {
 		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Application review' })
 		$script:fixture.OtherScope = @{}

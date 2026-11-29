@@ -10,7 +10,9 @@ same run, or -Remediate -WhatIf to simulate the entire operation. The report
 and candidate CSV are outputs; no approval file is needed. Packages with
 multiple resources and uncertain or conflicting cases are reported for manual
 review and not removed automatically. Direct group membership scopes can
-include filters; identities must still be identifiable and consistent.
+include filters; identities must still be identifiable and consistent. An
+unidentifiable review resource blocks affected users; if its user is also
+unknown, all candidates are blocked because a conflict cannot be ruled out.
 
 Pause backfill, reviews and other changes until remediation finishes, and run
 only one remediation at a time. Graph cannot lock these objects against
@@ -238,9 +240,16 @@ function Test-ReconciliationNonGroupDecision {
 function Get-ReconciliationReviewConflicts {
 	param([object[]]$Candidates)
 	$groups = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-	foreach ($candidate in $Candidates) { $null = $groups.Add([string]$candidate.Review.GroupId) }
+	$users = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+	foreach ($candidate in $Candidates) {
+		$null = $groups.Add([string]$candidate.Review.GroupId)
+		$null = $users.Add([string]$candidate.Review.UserId)
+	}
 	$records = @{}
 	$uncertainGroups = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+	$uncertainUsers = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+	$unidentified = [System.Collections.Generic.List[object]]::new()
+	$unknownUserAndResource = $false
 	Show-ReconciliationProgress 'Scanning all reviews for conflicting decisions' -Force
 	$allDefinitions = @(Get-ReconciliationReviewSnapshot $reviews)
 	$index = 0
@@ -287,7 +296,20 @@ function Get-ReconciliationReviewConflicts {
 						continue
 					}
 					if ($linkGroup -or $hasTypedGroup -or (Test-ReconciliationNonGroupDecision $decision $instance.scope)) { continue }
-					throw 'A review decision has an unidentifiable resource; tenant-wide conflict checking is incomplete.'
+					$servicePrincipalId = Get-ReconciliationLinkId ([string]$decision.principalLink) 'servicePrincipals'
+					if ($decision.principal.'@odata.type' -match '^#?microsoft\.graph\.servicePrincipalIdentity$' -and
+						-not $users.Contains([string]$decision.principal.id) -and
+						(-not $decision.principalLink -or ($servicePrincipalId -and
+							(-not $decision.principal.id -or [string]$decision.principal.id -eq $servicePrincipalId)))) { continue }
+					if ($ids.UserId) { $null = $uncertainUsers.Add([string]$ids.UserId) }
+					else { $unknownUserAndResource = $true }
+					$unidentified.Add([pscustomobject]@{
+						ReviewId = [string]$definition.id; InstanceId = [string]$instance.id; DecisionId = [string]$decision.id
+						UserId = [string]$ids.UserId; Reason = 'Review resource could not be identified for conflict checking.'
+						ScopeQuery = [string]$instance.scope.query; ResourceLink = [string]$decision.resourceLink
+						PrincipalLink = [string]$decision.principalLink
+					})
+					continue
 				}
 				if (-not $groups.Contains($groupId)) { continue }
 				$userId = $ids.UserId
@@ -308,7 +330,8 @@ function Get-ReconciliationReviewConflicts {
 			}
 		}
 	}
-	[pscustomobject]@{ Records = $records; UncertainGroups = $uncertainGroups }
+	[pscustomobject]@{ Records = $records; UncertainGroups = $uncertainGroups; UncertainUsers = $uncertainUsers
+		UnknownUserAndResource = $unknownUserAndResource; UnidentifiedDecisions = @($unidentified.ToArray()) }
 }
 
 function Get-ReconciliationEvidenceIssue {
@@ -336,6 +359,12 @@ function Get-ReconciliationEvidenceIssue {
 function Get-ReconciliationConflictIssue {
 	param($Row, $Conflicts)
 	$review = $Row.Review
+	if ($Conflicts.UnknownUserAndResource) {
+		return 'A review decision has an unknown user and resource; conflict checking is incomplete.'
+	}
+	if ($Conflicts.UncertainUsers.Contains([string]$review.UserId)) {
+		return 'A review decision for this user has an unknown resource; conflict checking is incomplete.'
+	}
 	if ($Conflicts.UncertainGroups.Contains([string]$review.GroupId)) {
 		return 'A review decision for this group could not be identified; conflict checking is incomplete.'
 	}
@@ -617,6 +646,7 @@ foreach ($row in $rows) {
 $preliminary = [System.Collections.Generic.List[object]]::new()
 $candidates = [System.Collections.Generic.List[object]]::new()
 $eligibleRows = [System.Collections.Generic.List[object]]::new()
+$conflicts = $null
 foreach ($id in @($rowsByAssignment.Keys | Sort-Object)) {
 	$matchingRows = @($rowsByAssignment[$id])
 	$validRows = @(foreach ($row in $matchingRows) {
@@ -686,6 +716,9 @@ $report = [ordered]@{
 	PreliminaryCandidateCount = $preliminary.Count; PreliminarySelectionPath = $selectionPath
 	Limitations = @('All packages in the specified catalog are checked, regardless of creation date.', 'Review instances outside the selected review window may be missed.', 'Concurrent or out-of-band changes may not be detected.', 'Results depend on Graph permissions and visibility.', 'For remediation, candidates are preliminary; consult the audit for revalidation and request outcomes.')
 	UnmatchedDecisions = @($issues.ToArray()); PackageIssues = @($packageIssues.ToArray())
+	ConflictCheckPerformed = [bool]$conflicts
+	UnidentifiedConflictDecisions = if ($conflicts) { @($conflicts.UnidentifiedDecisions) } else { @() }
+	UnknownConflictUserAndResource = if ($conflicts) { $conflicts.UnknownUserAndResource } else { $false }
 	DecisionsWithoutMatchingPackage = $noPackageMatches; Results = @($rows.ToArray())
 }
 $json = $report | ConvertTo-Json -Depth 40
@@ -695,6 +728,12 @@ try {
 	try { $writer.Write($json) } finally { $writer.Dispose() }
 } finally { $stream.Dispose() }
 Write-Host "Inventory report saved to $fullPath. $($rows.Count) result(s); $($issues.Count) unidentified decision(s); $($packageIssues.Count) package issue(s)."
+if ($conflicts -and $conflicts.UnidentifiedDecisions.Count) {
+	Write-Warning "$($conflicts.UnidentifiedDecisions.Count) review decision(s) had unknown resources; assignments that might conflict are excluded. See the JSON report."
+	if ($conflicts.UnknownUserAndResource) {
+		Write-Warning 'At least one review decision has both an unknown user and resource. All candidates are excluded because conflicts cannot be ruled out.'
+	}
+}
 if ($issues.Count) {
 	$missingGroups = @($issues | Where-Object MissingGroup).Count
 	$missingUsers = @($issues | Where-Object MissingUser).Count
