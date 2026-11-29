@@ -13,6 +13,8 @@ review and not removed automatically. Direct group membership scopes can
 include filters; identities must still be identifiable and consistent. An
 unidentifiable review resource blocks affected users; if its user is also
 unknown, all candidates are blocked because a conflict cannot be ruled out.
+Decisions reviewing a nested group itself are reported separately, not matched
+to individual users or used to block their assignments.
 
 Pause backfill, reviews and other changes until remediation finishes, and run
 only one remediation at a time. Graph cannot lock these objects against
@@ -227,6 +229,15 @@ function Get-ReconciliationDecisionIds {
 	[pscustomobject]@{ GroupId = $groupId; UserId = $userId }
 }
 
+function Get-ReconciliationGroupPrincipalId {
+	param($Decision)
+	$id = Get-ReconciliationLinkId ([string]$Decision.principalLink) 'groups'
+	if (-not $id -or ($Decision.principal.id -and [string]$Decision.principal.id -ne $id)) { return $null }
+	if ($Decision.principal.'@odata.type' -and
+		$Decision.principal.'@odata.type' -notmatch '^#?microsoft\.graph\.identity$') { return $null }
+	$id
+}
+
 function Test-ReconciliationNonGroupDecision {
 	param($Decision, $Scope)
 	if ((Get-ReconciliationLinkId ([string]$Decision.resourceLink) 'groups') -or $Decision.resource.type -eq 'Group') { return $false }
@@ -250,6 +261,7 @@ function Get-ReconciliationReviewConflicts {
 	$uncertainUsers = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 	$unidentified = [System.Collections.Generic.List[object]]::new()
 	$unknownUserAndResource = $false
+	$excludedGroupPrincipalCount = 0
 	Show-ReconciliationProgress 'Scanning all reviews for conflicting decisions' -Force
 	$allDefinitions = @(Get-ReconciliationReviewSnapshot $reviews)
 	$index = 0
@@ -276,6 +288,11 @@ function Get-ReconciliationReviewConflicts {
 			$instanceUri = "$definitionUri/instances/$([uri]::EscapeDataString([string]$instance.id))"
 			foreach ($decision in @(Get-ReconciliationReviewSnapshot "$instanceUri/decisions")) {
 				if (-not $decision.id) { throw 'A review decision has no ID; conflict checking is incomplete.' }
+				$principalGroupId = Get-ReconciliationGroupPrincipalId $decision
+				if ($principalGroupId -and -not $users.Contains($principalGroupId)) {
+					$excludedGroupPrincipalCount++
+					continue
+				}
 				$ids = Get-ReconciliationDecisionIds $decision $instance.scope
 				$groupId = $ids.GroupId
 				if ($groupId -and $scopeGroup -and $groupId -ne $scopeGroup) {
@@ -331,7 +348,8 @@ function Get-ReconciliationReviewConflicts {
 		}
 	}
 	[pscustomobject]@{ Records = $records; UncertainGroups = $uncertainGroups; UncertainUsers = $uncertainUsers
-		UnknownUserAndResource = $unknownUserAndResource; UnidentifiedDecisions = @($unidentified.ToArray()) }
+		UnknownUserAndResource = $unknownUserAndResource; UnidentifiedDecisions = @($unidentified.ToArray())
+		ExcludedGroupPrincipalCount = $excludedGroupPrincipalCount }
 }
 
 function Get-ReconciliationEvidenceIssue {
@@ -508,6 +526,7 @@ Write-Host "Catalog: $CatalogId (all packages). Reviews overlapping $($ReviewSta
 Write-Warning 'Pause backfill, review decisions and other assignment or package changes until remediation finishes.'
 $started = [datetimeoffset]::UtcNow
 $issues = [System.Collections.Generic.List[object]]::new()
+$groupPrincipalDecisions = [System.Collections.Generic.List[object]]::new()
 $packageIssues = [System.Collections.Generic.List[object]]::new()
 $decisionsByGroup = @{}
 $matchedGroupIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -536,6 +555,17 @@ foreach ($definition in $definitions) {
 		foreach ($decision in @(Get-ReconciliationReviewSnapshot "$instanceUri/decisions")) {
 			if (-not $decision.id -or -not $decision.decision) { throw 'A review decision has no ID or decision; no report was produced.' }
 			if ($decision.decision -ne 'Deny') { continue }
+			$principalGroupId = Get-ReconciliationGroupPrincipalId $decision
+			if ($principalGroupId) {
+				$groupPrincipalDecisions.Add([pscustomobject]@{
+					ReviewId = [string]$definition.id; InstanceId = [string]$instance.id; DecisionId = [string]$decision.id
+					PrincipalGroupId = $principalGroupId; Decision = [string]$decision.decision; ApplyResult = [string]$decision.applyResult
+					Reason = 'The reviewed member is a nested group, not an individual user.'
+					ScopeQuery = [string]$instance.scope.query; ResourceLink = [string]$decision.resourceLink
+					PrincipalLink = [string]$decision.principalLink
+				})
+				continue
+			}
 			$ids = Get-ReconciliationDecisionIds $decision $instance.scope
 			$groupId = $ids.GroupId
 			$userId = $ids.UserId
@@ -716,6 +746,8 @@ $report = [ordered]@{
 	PreliminaryCandidateCount = $preliminary.Count; PreliminarySelectionPath = $selectionPath
 	Limitations = @('All packages in the specified catalog are checked, regardless of creation date.', 'Review instances outside the selected review window may be missed.', 'Concurrent or out-of-band changes may not be detected.', 'Results depend on Graph permissions and visibility.', 'For remediation, candidates are preliminary; consult the audit for revalidation and request outcomes.')
 	UnmatchedDecisions = @($issues.ToArray()); PackageIssues = @($packageIssues.ToArray())
+	ExcludedGroupPrincipalDecisions = @($groupPrincipalDecisions.ToArray())
+	ExcludedConflictGroupPrincipalCount = if ($conflicts) { $conflicts.ExcludedGroupPrincipalCount } else { 0 }
 	ConflictCheckPerformed = [bool]$conflicts
 	UnidentifiedConflictDecisions = if ($conflicts) { @($conflicts.UnidentifiedDecisions) } else { @() }
 	UnknownConflictUserAndResource = if ($conflicts) { $conflicts.UnknownUserAndResource } else { $false }
@@ -728,6 +760,12 @@ try {
 	try { $writer.Write($json) } finally { $writer.Dispose() }
 } finally { $stream.Dispose() }
 Write-Host "Inventory report saved to $fullPath. $($rows.Count) result(s); $($issues.Count) unidentified decision(s); $($packageIssues.Count) package issue(s)."
+if ($groupPrincipalDecisions.Count) {
+	Write-Host "$($groupPrincipalDecisions.Count) Deny decision(s) reviewed nested groups, not users; recorded separately and excluded from user assignment matching."
+}
+if ($conflicts -and $conflicts.ExcludedGroupPrincipalCount) {
+	Write-Host "$($conflicts.ExcludedGroupPrincipalCount) nested-group decision(s) excluded from individual-user conflict checking."
+}
 if ($conflicts -and $conflicts.UnidentifiedDecisions.Count) {
 	Write-Warning "$($conflicts.UnidentifiedDecisions.Count) review decision(s) had unknown resources; assignments that might conflict are excluded. See the JSON report."
 	if ($conflicts.UnknownUserAndResource) {

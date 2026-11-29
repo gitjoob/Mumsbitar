@@ -152,6 +152,41 @@ Describe 'Review assignment reconciliation' {
 		$report.PreliminaryCandidateCount | Should -Be 0
 	}
 
+	It 'reports nested-group denials separately without blocking applied user denials' -TestCases @(
+		@{ TypedIdentity = $false }
+		@{ TypedIdentity = $true }
+	) {
+		param($TypedIdentity)
+		$nestedGroup = '44444444-4444-4444-4444-444444444444'
+		$decision = $script:fixture.Decisions[0].Clone()
+		$decision.id = 'nested-denial'
+		$decision.principalLink = "$script:base/groups/$nestedGroup"
+		$decision.principal = @{ id = $nestedGroup }
+		if ($TypedIdentity) { $decision.principal.'@odata.type' = '#microsoft.graph.identity' }
+		$script:fixture.Decisions += $decision
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 1
+		$script:fixture.Posts[0].assignment.id | Should -Be 'assignment-1'
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnmatchedDecisions.Count | Should -Be 0
+		$report.ExcludedGroupPrincipalDecisions.Count | Should -Be 1
+		$report.ExcludedGroupPrincipalDecisions[0].PrincipalGroupId | Should -Be $nestedGroup
+		$report.ExcludedConflictGroupPrincipalCount | Should -Be 1
+		$report.Results.Count | Should -Be 1
+	}
+
+	It 'does not infer user removals from a nested-group denial alone' {
+		$nestedGroup = '44444444-4444-4444-4444-444444444444'
+		$script:fixture.Decisions[0].principalLink = "$script:base/groups/$nestedGroup"
+		$script:fixture.Decisions[0].principal = @{ id = $nestedGroup }
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.UnmatchedDecisions.Count | Should -Be 0
+		$report.ExcludedGroupPrincipalDecisions.Count | Should -Be 1
+		$report.PreliminaryCandidateCount | Should -Be 0
+	}
+
 	It 'does not infer a group from a conflicting structured resource' {
 		$script:fixture.Decisions[0].resourceLink = $null
 		$script:fixture.Decisions[0].resource = @{ type = 'Group'; id = '55555555-5555-5555-5555-555555555555' }
@@ -535,6 +570,52 @@ Describe 'Review assignment reconciliation' {
 		$report.UnidentifiedConflictDecisions.Count | Should -Be 1
 		$report.UnidentifiedConflictDecisions[0].UserId | Should -Be $otherUser
 		$report.UnknownConflictUserAndResource | Should -BeFalse
+	}
+
+	It 'does not let a nested-group approval block user remediation even when its resource is unknown' -TestCases @(
+		@{ KnownResource = $false }
+		@{ KnownResource = $true }
+	) {
+		param($KnownResource)
+		$nestedGroup = '44444444-4444-4444-4444-444444444444'
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherScope = @{}
+		$script:fixture.OtherDecisions = @(@{ id = 'nested-approval'; decision = 'Approve'
+			principalLink = "$script:base/groups/$nestedGroup"; principal = @{ id = $nestedGroup } })
+		if ($KnownResource) { $script:fixture.OtherDecisions[0].resourceLink = "$script:base/groups/$script:group" }
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 1
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.ExcludedConflictGroupPrincipalCount | Should -Be 1
+		$report.UnknownConflictUserAndResource | Should -BeFalse
+		$report.UnidentifiedConflictDecisions.Count | Should -Be 0
+	}
+
+	It 'does not skip contradictory group principal evidence in conflict checking' -TestCases @(
+		@{ Conflict = 'id' }
+		@{ Conflict = 'type' }
+		@{ Conflict = 'candidate' }
+	) {
+		param($Conflict)
+		$nestedGroup = '44444444-4444-4444-4444-444444444444'
+		$script:fixture.ExtraDefinitions = @(@{ id = 'review-2'; displayName = 'Other review' })
+		$script:fixture.OtherScope = @{}
+		$decision = @{ id = 'other'; decision = 'Approve'
+			principalLink = "$script:base/groups/$nestedGroup"; principal = @{ id = $nestedGroup } }
+		switch ($Conflict) {
+			'id' { $decision.principal.id = $script:userId }
+			'type' { $decision.principal.'@odata.type' = '#microsoft.graph.userIdentity' }
+			'candidate' {
+				$decision.principalLink = "$script:base/groups/$script:userId"
+				$decision.principal.id = $script:userId
+			}
+		}
+		$script:fixture.OtherDecisions = @($decision)
+		Invoke-Approval -Apply
+		$script:fixture.Posts.Count | Should -Be 0
+		$report = Get-Content -LiteralPath $script:reportPath -Raw | ConvertFrom-Json
+		$report.ExcludedConflictGroupPrincipalCount | Should -Be 0
+		$report.UnknownConflictUserAndResource | Should -BeTrue
 	}
 
 	It 'blocks only the affected user when a conflicting resource is unknown' {
