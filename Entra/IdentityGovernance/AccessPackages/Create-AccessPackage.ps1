@@ -28,9 +28,9 @@ listed groups as named users. Use NA to omit a later stage.
 Names and descriptions must use business-friendly application and access terms.
 Names must not contain "Access Package", "AP", or "SG", or identify the owner.
 
-All directory member users, excluding guests, can request access. Managers can
-request on behalf of their employees; authorized administrators retain their
-standard assignment permissions. Justification and approval are required.
+All directory member users, excluding guests, can request access for themselves.
+Manager requests on behalf of employees are disabled; authorized administrators
+retain their standard assignment permissions. Justification and approval are required.
 CSV uses manager approval and adds a stage when application owners are supplied.
 XLSX uses its specified stages regardless of group size. Each stage allows 14 days.
 Assignments expire after 365 days. Custom schedules and approved extensions
@@ -909,7 +909,7 @@ foreach ($row in $rows) {
 				}
 				$policy = Send-GraphBody -Uri "$baseUri/assignmentPolicies" -Body @{
 					displayName = "$name - Requests"
-					description = 'All directory members excluding guests; self, administrator and manager requests.'
+					description = 'All directory members excluding guests; self-service requests and administrative assignments.'
 					accessPackage = @{ id = $newPackageId }
 					allowedTargetScope = 'allMemberUsers'
 					specificAllowedTargets = @()
@@ -920,10 +920,10 @@ foreach ($row in $rows) {
 						enableTargetsToSelfUpdateAccess = $true
 						enableTargetsToSelfRemoveAccess = $true
 						allowCustomAssignmentSchedule = $true
-						enableOnBehalfRequestorsToAddAccess = $true
-						enableOnBehalfRequestorsToUpdateAccess = $true
+						enableOnBehalfRequestorsToAddAccess = $false
+						enableOnBehalfRequestorsToUpdateAccess = $false
 						enableOnBehalfRequestorsToRemoveAccess = $false
-						onBehalfRequestors = @(@{ '@odata.type' = '#microsoft.graph.targetManager'; managerLevel = 1 })
+						onBehalfRequestors = @()
 					}
 					requestApprovalSettings = @{
 						isApprovalRequiredForAdd = $true

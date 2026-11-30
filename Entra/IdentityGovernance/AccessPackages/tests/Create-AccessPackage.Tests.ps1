@@ -1167,11 +1167,10 @@ Finance reporting - Edit reports,Edit financial reports.,$script:groupId,$script
 		$policy.requestorSettings.enableTargetsToSelfAddAccess | Should -BeTrue
 		$policy.requestorSettings.enableTargetsToSelfUpdateAccess | Should -BeTrue
 		$policy.requestorSettings.allowCustomAssignmentSchedule | Should -BeTrue
-		$policy.requestorSettings.enableOnBehalfRequestorsToAddAccess | Should -BeTrue
-		$policy.requestorSettings.enableOnBehalfRequestorsToUpdateAccess | Should -BeTrue
-		$policy.requestorSettings.onBehalfRequestors.Count | Should -Be 1
-		$policy.requestorSettings.onBehalfRequestors[0].'@odata.type' | Should -Be '#microsoft.graph.targetManager'
-		$policy.requestorSettings.onBehalfRequestors[0].managerLevel | Should -Be 1
+		$policy.requestorSettings.enableOnBehalfRequestorsToAddAccess | Should -BeFalse
+		$policy.requestorSettings.enableOnBehalfRequestorsToUpdateAccess | Should -BeFalse
+		$policy.requestorSettings.enableOnBehalfRequestorsToRemoveAccess | Should -BeFalse
+		$policy.requestorSettings.onBehalfRequestors | Should -HaveCount 0
 		$policy.requestApprovalSettings.isApprovalRequiredForAdd | Should -BeTrue
 		$policy.requestApprovalSettings.isApprovalRequiredForUpdate | Should -BeTrue
 		$policy.requestApprovalSettings.isRequestorJustificationRequired | Should -BeTrue

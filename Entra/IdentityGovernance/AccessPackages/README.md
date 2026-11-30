@@ -296,7 +296,7 @@ size. Without either, the CSV policy has only the manager stage.
 | Setting | Value |
 | --- | --- |
 | Eligible recipients | All members (excluding guests) (`allMemberUsers`). |
-| Requesters | Self, authorized administrators, and the recipient's direct manager. |
+| Requesters | Self and authorized administrators. Manager-on-behalf requests are disabled. |
 | Request justification | Required. |
 | Approval | Required for new assignments and extensions/updates. |
 | CSV approval stages | Direct manager with optional fallback users, followed by application-owner users if supplied, regardless of group size. |
@@ -318,7 +318,8 @@ The transitive **user** count includes users in nested groups, not nested group
 objects, devices or service principals. The Graph advanced count query uses
 eventual consistency. Group size does not determine approval stages. Manager approval
 uses the recipient's manager (`targetManager`), not the manager of the person
-submitting an on-behalf-of request.
+submitting a request. Disabling manager-on-behalf requests does not disable
+manager approval stages.
 
 The portal's "For users, service principals and agent identities in your
 directory" heading has separate eligibility choices. This script selects
@@ -328,6 +329,29 @@ Catalog visibility behavior is unchanged: new catalogs are externally visible,
 but this does not make guests eligible under the member-only policy. Existing
 catalog visibility is not changed. Existing packages and policies are skipped,
 not migrated to the member-only scope.
+
+### Disable manager-on-behalf requests in existing catalogs
+
+`Create-AccessPackage.ps1` does not update existing policies. Use the standalone
+bulk script with an explicit list of catalog IDs:
+
+```powershell
+Connect-MgGraph -Scopes 'EntitlementManagement.ReadWrite.All'
+$catalogIds = @('<catalog ID>', '<another catalog ID>')
+.\Disable-AccessPackageManagerRequests.ps1 -CatalogIds $catalogIds -WhatIf
+# After reviewing the preview:
+.\Disable-AccessPackageManagerRequests.ps1 -CatalogIds $catalogIds
+```
+
+The connection must have permission to manage policies in those catalogs.
+The script removes managers from on-behalf requestors in every policy in the
+selected catalogs, preserving other on-behalf requestors. When none remain,
+on-behalf add, update and remove requests are disabled. Self-service settings,
+manager approval stages, expiry, notifications and assignments are unchanged.
+It reads each policy before a full Graph PUT and verifies the settings afterwards.
+Do not edit these policies concurrently. A failure stops the run, retaining
+earlier verified updates. The private JSONL audit stores original settings and
+planned changes; check it and Entra before retrying an uncertain update.
 
 ### Required manual manager-bypass step
 
