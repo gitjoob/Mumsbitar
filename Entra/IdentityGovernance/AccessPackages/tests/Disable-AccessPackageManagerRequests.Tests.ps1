@@ -88,6 +88,10 @@ Describe 'Disabling manager-on-behalf requests' {
 			}
 			if ($Uri -match '/assignmentPolicies/policy-([12])\?') {
 				$number = $Matches[1]
+				$decoded = [uri]::UnescapeDataString($Uri)
+				if ($decoded -match '\$expand=[^&]*\bquestions\b') {
+					throw "InvalidFilter: Property 'questions' is not a navigation property."
+				}
 				$copy = $fixture.Policy | ConvertTo-Json -Depth 100 | ConvertFrom-Json -AsHashtable
 				if ($number -eq '2' -and $copy.id -ne 'policy-2') {
 					$copy.id = 'policy-2'
@@ -169,6 +173,7 @@ Describe 'Disabling manager-on-behalf requests' {
 		@{ Invalid = 'catalog'; Message = 'unexpected catalog' }
 		@{ Invalid = 'paging'; Message = 'invalid or repeated' }
 		@{ Invalid = 'settings'; Message = "missing 'reviewSettings'" }
+		@{ Invalid = 'questions'; Message = "missing 'questions'" }
 		@{ Invalid = 'unknown'; Message = 'unsupported property' }
 		@{ Invalid = 'partial'; Message = 'partial policy settings' }
 	) {
@@ -178,6 +183,7 @@ Describe 'Disabling manager-on-behalf requests' {
 			'catalog' { $script:fixture.WrongCatalog = $true }
 			'paging' { $script:fixture.Paginate = $true; $script:fixture.BadPaging = $true }
 			'settings' { $script:fixture.Policy.Remove('reviewSettings') }
+			'questions' { $script:fixture.Policy.Remove('questions') }
 			'unknown' { $script:fixture.Policy.futureSetting = $true }
 			'partial' { $script:fixture.Policy['questions@odata.nextLink'] = 'https://graph.microsoft.com/v1.0/more' }
 		}

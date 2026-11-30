@@ -143,7 +143,7 @@ try {
 					if (-not $reference.id -or -not $seenPolicies.Add([string]$reference.id)) { throw 'A policy has a missing or repeated ID.' }
 					$policyId = [string]$reference.id
 					$policyUri = "$em/assignmentPolicies/$([uri]::EscapeDataString($policyId))"
-					$readUri = "$policyUri`?`$expand=accessPackage,questions,customExtensionStageSettings"
+					$readUri = "$policyUri`?`$expand=accessPackage,customExtensionStageSettings"
 					Write-Host "Checking '$($package.displayName)' policy $policyId."
 					$policy = Invoke-MgGraphRequest -Method GET -Uri $readUri -OutputType Hashtable -ErrorAction Stop
 					$body = Get-ManagerRequestPolicyBody $policy $policyId ([string]$package.id)
