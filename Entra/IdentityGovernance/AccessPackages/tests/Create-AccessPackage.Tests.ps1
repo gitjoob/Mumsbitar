@@ -9,6 +9,8 @@ BeforeAll {
 	$script:groupId = '11111111-1111-1111-1111-111111111111'
 	$script:ownerId = '22222222-2222-2222-2222-222222222222'
 	$script:fallbackId = '33333333-3333-3333-3333-333333333333'
+	$script:appId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+	$script:appRoleId = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
 	$tokens = $null
 	$parseErrors = $null
 	$ast = [System.Management.Automation.Language.Parser]::ParseFile($script:scriptPath, [ref]$tokens, [ref]$parseErrors)
@@ -182,6 +184,13 @@ Finance reporting - Read reports,View financial reports.,$script:groupId,$script
 			OwnerNextPage = @{}
 			DirectMembers = @{}
 			AppAssignments = @{}
+			SingleType = '#microsoft.graph.group'
+			AppRoles = @(@{ id = $script:appRoleId; displayName = 'Reader'; isEnabled = $true; allowedMemberTypes = @('User') })
+			AppOwners = @()
+			AppRoleAssignments = @()
+			AppUserTypes = @{}
+			AppPackage = $false
+			AppPackageRoleId = $script:appRoleId
 			PackageGroups = @($script:groupId)
 			OmitPackageResourceRoles = $false
 			PolicyDuration = 'P365D'
@@ -232,6 +241,7 @@ Finance reporting - Read reports,View financial reports.,$script:groupId,$script
 			$fixture.DirectMembers[$GroupId]
 		}.GetNewClosure())
 		$fixtureGroupId = $script:groupId
+		$fixtureAppId = $script:appId
 		Mock Invoke-MgGraphRequest ({
 			param($Uri, $Method, $Body)
 
@@ -257,6 +267,18 @@ Finance reporting - Read reports,View financial reports.,$script:groupId,$script
 				throw $record
 			}
 			if ($Method -eq 'GET') {
+				if ($uriText -match '/directoryObjects/([^?]+)$') {
+					return @{ id = $Matches[1]; '@odata.type' = $fixture.SingleType }
+				}
+				if ($uriText -match '/servicePrincipals/([^/?]+)\?') {
+					return @{ id = $Matches[1]; displayName = 'Example application'; appRoles = $fixture.AppRoles }
+				}
+				if ($uriText -match '/servicePrincipals/([^/]+)/owners\?') {
+					return @{ value = @($fixture.AppOwners) }
+				}
+				if ($uriText -match '/servicePrincipals/([^/]+)/appRoleAssignedTo$') {
+					return @{ value = @($fixture.AppRoleAssignments) }
+				}
 				if ($uriText -match '/groups/([^/]+)/appRoleAssignments$') {
 					return @{ value = @($fixture.AppAssignments[$Matches[1]] | Where-Object { $_ }) }
 				}
@@ -284,6 +306,10 @@ Finance reporting - Read reports,View financial reports.,$script:groupId,$script
 				if ($uriText -match '/users/([^?]+)') {
 					$id = $Matches[1]
 					if ($id -eq $fixture.DeniedUserId) { throw 'User not found or forbidden.' }
+					if ($uriText -match 'userType') {
+						$userType = if ($fixture.AppUserTypes.ContainsKey($id)) { $fixture.AppUserTypes[$id] } else { 'Member' }
+						return @{ id = $id; userType = $userType }
+					}
 					return @{ id = $id; displayName = 'Approver' }
 				}
 				if ($decodedUri -match "/users\?\`$filter=userPrincipalName eq '([^']+)' or mail eq '\1'&\`$select=id,userPrincipalName,mail,displayName$") {
@@ -338,11 +364,22 @@ Finance reporting - Read reports,View financial reports.,$script:groupId,$script
 						})
 					}
 					if ($fixture.OmitPackageResourceRoles) { $package.Remove('resourceRoleScopes') }
+					if ($fixture.AppPackage) {
+						$package.resourceRoleScopes = @(@{
+							role = @{ originSystem = 'AadApplication'; originId = $fixture.AppPackageRoleId }
+							scope = @{ originSystem = 'AadApplication'; originId = $fixtureAppId; isRootScope = $true }
+						})
+					}
 					return $package
 				}
 				if ($decodedUri -match "/assignments\?\`$filter=accessPackage/id eq '(existing|new)-package-id'&") { return @{ value = $fixture.Assignments } }
 				if ($decodedUri -match "/assignmentRequests\?\`$filter=accessPackage/id eq '(existing|new)-package-id'&") { return @{ value = $fixture.AssignmentRequests } }
 				if ($uriText -match '/resourceRoles\?') {
+					if ($decodedUri -match "originSystem eq 'AadApplication'") {
+						$roles = @($fixture.AppRoles)
+						if (-not $roles.Count) { $roles = @(@{ id = '00000000-0000-0000-0000-000000000000' }) }
+						return @{ value = @($roles | ForEach-Object { @{ id = "role-$($_.id)"; originId = $_.id; originSystem = 'AadApplication' } }) }
+					}
 					if ($decodedUri -notmatch "originSystem eq 'AadGroup' and resource/id eq 'resource-id(?:-([^']+))?'") {
 						throw 'Resource-role lookup must filter by origin system and resource ID.'
 					}
@@ -360,6 +397,10 @@ Finance reporting - Read reports,View financial reports.,$script:groupId,$script
 						return @{ value = @() }
 					}
 					if (-not $fixture.ResourceExists -or $fixture.NeverReady) { return @{ value = @() } }
+					if ($decodedUri -match "originSystem eq 'AadApplication'") {
+						return @{ value = @(@{ id = 'app-resource-id'; originId = $fixtureAppId; originSystem = 'AadApplication'
+							scopes = @(@{ id = 'app-scope-id'; originId = $fixtureAppId; originSystem = 'AadApplication'; isRootScope = $true }) }) }
+					}
 					$resourceGroupId = if ($decodedUri -match "originId eq '([^']+)'") { $Matches[1] } else { $fixtureGroupId }
 					$resourceId = if ($resourceGroupId -eq $fixtureGroupId) { 'resource-id' } else { "resource-id-$resourceGroupId" }
 					return @{
@@ -399,6 +440,161 @@ Finance reporting - Read reports,View financial reports.,$script:groupId,$script
 			}
 			throw "Unexpected Graph request: $Method $uriText"
 		}.GetNewClosure())
+	}
+
+	Context 'Single object creation' {
+		BeforeEach {
+			$script:graphFixture.AppOwners = @(@{ id = $script:ownerId; '@odata.type' = '#microsoft.graph.user' })
+		}
+
+		It 'creates a group package with three specified stages and preserves backfill' {
+			$script:graphFixture.GroupOwners[$script:groupId] = @(@{ id = $script:ownerId; '@odata.type' = '#microsoft.graph.user' })
+			$script:graphFixture.DirectMembers[$script:groupId] = @([pscustomobject]@{ Id = $script:fallbackId; UserType = 'Member' })
+			$result = & $script:scriptPath -ObjectId $script:groupId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-Approver2 ResourceOwner -Approver3 $script:fallbackId -FallbackApproverIds $script:fallbackId -Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Created'
+			$result.ApprovalStages | Should -Be 3
+			$result.AssignmentsSubmitted | Should -Be 1
+			$stages = (Get-PostedBody '/assignmentPolicies').requestApprovalSettings.stages
+			$stages[0].primaryApprovers[0].'@odata.type' | Should -Be '#microsoft.graph.targetManager'
+			$stages[1].primaryApprovers[0].userId | Should -Be $script:ownerId
+			$stages[2].primaryApprovers[0].userId | Should -Be $script:fallbackId
+		}
+
+		It 'creates an application package with the selected application role and application owners' {
+			$script:graphFixture.SingleType = '#microsoft.graph.servicePrincipal'
+			$result = & $script:noBackfillScriptPath -ObjectId $script:appId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-Approver2 ResourceOwner -FallbackApproverIds $script:fallbackId -Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Created'
+			$result.ApprovalStages | Should -Be 2
+			(Get-PostedBody '/resourceRoleScopes').role.originId | Should -Be $script:appRoleId
+			(Get-PostedBody '/resourceRoleScopes').role.originSystem | Should -Be 'AadApplication'
+			(Get-PostedBody '/assignmentPolicies').requestApprovalSettings.stages[1].primaryApprovers[0].userId | Should -Be $script:ownerId
+		}
+
+		It 'requires a role selection when multiple user roles exist' {
+			$script:graphFixture.SingleType = '#microsoft.graph.servicePrincipal'
+			$script:graphFixture.AppRoles += @{ id = 'cccccccc-cccc-cccc-cccc-cccccccccccc'; displayName = 'Writer'; isEnabled = $true; allowedMemberTypes = @('User') }
+			{ & $script:noBackfillScriptPath -ObjectId $script:appId -Name 'Finance' -Description 'View reports' `
+				-CatalogName $script:graphFixture.CatalogName -Approver1 Manager -Confirm:$false } | Should -Throw '*Select exactly one*'
+			$script:graphFixture.Writes | Should -HaveCount 0
+			$result = & $script:noBackfillScriptPath -ObjectId $script:appId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-AppRoleId $script:appRoleId -Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Created'
+			(Get-PostedBody '/resourceRoleScopes').role.originId | Should -Be $script:appRoleId
+		}
+
+		It 'selects default access when no app roles are defined' {
+			$script:graphFixture.SingleType = '#microsoft.graph.servicePrincipal'
+			$script:graphFixture.AppRoles = @()
+			$result = & $script:noBackfillScriptPath -ObjectId $script:appId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Created'
+			(Get-PostedBody '/resourceRoleScopes').role.originId | Should -Be '00000000-0000-0000-0000-000000000000'
+		}
+
+		It 'imports an application missing from the catalog before linking its role' {
+			$script:graphFixture.SingleType = '#microsoft.graph.servicePrincipal'
+			$script:graphFixture.ResourceExists = $false
+			$result = & $script:noBackfillScriptPath -ObjectId $script:appId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Created'
+			(Get-PostedBody '/resourceRequests').resource.originSystem | Should -Be 'AadApplication'
+			(Get-PostedBody '/resourceRequests').resource.originId | Should -Be $script:appId
+		}
+
+		It 'backfills direct users of only the selected app role and excludes groups' {
+			$script:graphFixture.SingleType = '#microsoft.graph.servicePrincipal'
+			$script:graphFixture.AppPackage = $true
+			$script:graphFixture.ExistingPackage = $true
+			$script:graphFixture.AppRoleAssignments = @(
+				@{ resourceId = $script:appId; appRoleId = $script:appRoleId; principalType = 'User'; principalId = $script:ownerId }
+				@{ resourceId = $script:appId; appRoleId = $script:appRoleId; principalType = 'Group'; principalId = $script:groupId }
+				@{ resourceId = $script:appId; appRoleId = 'cccccccc-cccc-cccc-cccc-cccccccccccc'; principalType = 'User'; principalId = $script:fallbackId }
+			)
+			$result = & $script:scriptPath -ObjectId $script:appId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Skipped'
+			$result.AssignmentsSubmitted | Should -Be 1
+			$result.ApplicationNonUserAssignmentsExcluded | Should -Be 1
+			(Get-PostedBody '/assignmentRequests').assignment.targetId | Should -Be $script:ownerId
+		}
+
+		It 'does not backfill if the existing package has a different application role' {
+			$script:graphFixture.SingleType = '#microsoft.graph.servicePrincipal'
+			$script:graphFixture.AppPackage = $true
+			$script:graphFixture.ExistingPackage = $true
+			$script:graphFixture.AppPackageRoleId = 'cccccccc-cccc-cccc-cccc-cccccccccccc'
+			$result = & $script:scriptPath -ObjectId $script:appId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-Confirm:$false -WarningAction SilentlyContinue
+			$result.AssignmentBackfill | Should -Be 'Failed'
+			$result.AssignmentBackfillError | Should -Match 'exactly the requested application role'
+			$script:graphFixture.Writes | Should -HaveCount 0
+		}
+
+		It 'previews direct application backfill without writes and skips covered users' {
+			$script:graphFixture.SingleType = '#microsoft.graph.servicePrincipal'
+			$script:graphFixture.AppPackage = $true
+			$script:graphFixture.ExistingPackage = $true
+			$script:graphFixture.AppRoleAssignments = @(
+				@{ resourceId = $script:appId; appRoleId = $script:appRoleId; principalType = 'User'; principalId = $script:ownerId }
+				@{ resourceId = $script:appId; appRoleId = $script:appRoleId; principalType = 'User'; principalId = $script:fallbackId }
+			)
+			$script:graphFixture.Assignments = @(@{ state = 'delivered'; target = @{ objectId = $script:ownerId } })
+			$result = & $script:scriptPath -ObjectId $script:appId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-WhatIf -WarningAction SilentlyContinue
+			$result.AssignmentsWouldSubmit | Should -Be 1
+			$result.AssignmentsAlreadyCovered | Should -Be 1
+			$script:graphFixture.Writes | Should -HaveCount 0
+		}
+
+		It 'backfills a new application package only after verifying its role and skips guests' {
+			$script:graphFixture.SingleType = '#microsoft.graph.servicePrincipal'
+			$script:graphFixture.AppPackage = $true
+			$script:graphFixture.AppUserTypes[$script:fallbackId] = 'Guest'
+			$script:graphFixture.AppRoleAssignments = @(
+				@{ resourceId = $script:appId; appRoleId = $script:appRoleId; principalType = 'User'; principalId = $script:ownerId }
+				@{ resourceId = $script:appId; appRoleId = $script:appRoleId; principalType = 'User'; principalId = $script:fallbackId }
+			)
+			$result = & $script:scriptPath -ObjectId $script:appId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Created'
+			$result.AssignmentBackfill | Should -Be 'Processed'
+			$result.AssignmentsSubmitted | Should -Be 1
+			(Get-PostedBody '/assignmentRequests').assignment.targetId | Should -Be $script:ownerId
+		}
+
+		It 'fails closed on malformed application assignments before submitting any requests' {
+			$script:graphFixture.SingleType = '#microsoft.graph.servicePrincipal'
+			$script:graphFixture.AppPackage = $true
+			$script:graphFixture.ExistingPackage = $true
+			$script:graphFixture.AppRoleAssignments = @(
+				@{ resourceId = $script:appId; appRoleId = $script:appRoleId; principalType = 'User'; principalId = $script:ownerId }
+				@{ resourceId = $script:appId; appRoleId = 'invalid'; principalType = 'User'; principalId = $script:fallbackId }
+			)
+			$result = & $script:scriptPath -ObjectId $script:appId -Name 'Finance reporting - Read reports' `
+				-Description 'View reports' -CatalogName $script:graphFixture.CatalogName -Approver1 Manager `
+				-Confirm:$false -WarningAction SilentlyContinue
+			$result.AssignmentBackfill | Should -Be 'Failed'
+			$result.AssignmentBackfillError | Should -Match 'invalid role ID'
+			$script:graphFixture.Writes | Should -HaveCount 0
+		}
+
+		It 'rejects unsupported directory object types before writing' {
+			$script:graphFixture.SingleType = '#microsoft.graph.user'
+			{ & $script:noBackfillScriptPath -ObjectId $script:ownerId -Name 'Finance' -Description 'View reports' `
+				-CatalogName $script:graphFixture.CatalogName -Approver1 Manager -Confirm:$false } | Should -Throw '*not a group or service principal*'
+			$script:graphFixture.Writes | Should -HaveCount 0
+		}
 	}
 
 	Context 'Assignment backfill' {

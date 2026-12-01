@@ -1,7 +1,8 @@
 # Access package creation
 
 [Create-AccessPackage.ps1](./Create-AccessPackage.ps1) creates one group-based
-access package and request policy per CSV or Excel row. It reuses the mandatory
+access package and request policy per CSV or Excel row, or a single package
+for one group or enterprise application. It reuses the mandatory
 `-CatalogName` or creates a published catalog if no exact match exists.
 Ambiguous catalog names stop the run; unpublished catalogs must be published
 first. Existing packages with the same name in that catalog are skipped,
@@ -46,12 +47,41 @@ may be required. Scopes do not grant Entra roles: activate any required PIM
 role before reconnecting. A Graph 403 can still indicate missing role permissions
 even when the scope check passes.
 
-The script only manages cloud-assigned security groups and Microsoft 365
+For group resources, the script only manages cloud-assigned security groups and Microsoft 365
 groups. Synchronized, dynamic, distribution, mail-enabled security and
 role-assignable groups fail explicitly rather than creating unusable packages.
 It adds the group's **Member** role, never its Owner role.
 Roles are read from the catalog's `resourceRoles` endpoint, filtered by origin
 system and resource ID; expanded resource role lists can be empty in Graph.
+
+## Single group or enterprise application
+
+Single-object mode identifies the directory object using `Directory.Read.All`
+in addition to the permissions above. Use the group's object ID or the
+enterprise application's **service principal object ID**, not its client ID:
+
+```powershell
+Connect-MgGraph -Scopes 'EntitlementManagement.ReadWrite.All','Group.Read.All','User.ReadBasic.All','Directory.Read.All'
+
+.\Create-AccessPackage.ps1 -ObjectId '<group or service principal object ID>' `
+    -Name 'Finance reporting' -Description 'Access to financial reports.' `
+    -CatalogName 'Business applications' -Approver1 'Manager' `
+    -Approver2 'ResourceOwner' -FallbackApproverIds '<fallback user object ID>' -WhatIf
+```
+
+`-Approver1` is required; `-Approver2` and `-Approver3` add consecutive
+approval stages. Each accepts `Manager`, `ResourceOwner`, user object IDs, UPNs
+or email addresses; separate multiple approvers with commas or semicolons.
+Manager can appear in only one stage. ResourceOwner resolves current human
+group or service principal owners to named approvers at creation time; later
+owner changes do not update the policy. A stage without human owners fails.
+Supply fallback users for manager stages. Review the `-WhatIf` output before
+running without it.
+
+An application package grants **one application role**, not its assigned groups.
+If there are multiple enabled roles available to users, choose one with
+`-AppRoleId '<application role ID>'`; if there are no app roles, the default
+access role is used. Catalog resources may remain if creation fails.
 
 ## Backfill existing group members
 
@@ -73,6 +103,16 @@ Each run reads current direct group membership from Graph, not workbook member
 data. Recent membership changes may take time to appear. A removed assignment
 can be recreated if the user is still an eligible group member and no existing
 assignment or pending add request covers them; backfill does not check review decisions.
+
+For a single application, backfill is also enabled by default. It considers
+only direct member-user assignments to the selected application role. It
+excludes guests, group assignments and service principal assignments; it does
+not expand groups into individual direct application assignments. It verifies
+the package contains exactly the selected application role before backfilling.
+Graph application assignment reads can be delayed. An access-package assignment
+can cause an existing direct application assignment to be removed on expiration,
+so review the preview carefully before enabling a live run. Backfill requests
+may require approval and submitted does not mean delivered.
 
 If a group has been removed from the package, backfill stops and reports the
 package name and the group ID still present in the input. Verify the package's

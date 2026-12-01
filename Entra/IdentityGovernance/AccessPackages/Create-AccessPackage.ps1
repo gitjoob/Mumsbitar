@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Creates group-based access packages from a CSV or XLSX file.
+Creates access packages from a CSV/XLSX file or one group or enterprise application.
 .DESCRIPTION
 Connect to Microsoft Graph first. Requires EntitlementManagement.ReadWrite.All,
 group read permissions, user read permissions, and appropriate licensing and roles.
@@ -33,6 +33,13 @@ Manager requests on behalf of employees are disabled; authorized administrators
 retain their standard assignment permissions. Justification and approval are required.
 CSV uses manager approval and adds a stage when application owners are supplied.
 XLSX uses its specified stages regardless of group size. Each stage allows 14 days.
+Single-object mode uses -Approver1, -Approver2 and -Approver3 to specify
+consecutive stages. Each accepts Manager, ResourceOwner or user IDs, UPNs or
+mail addresses. ResourceOwner snapshots human owners as named approvers.
+Use a group object ID or enterprise application's service principal object ID,
+not the application/client ID. Single mode also needs Directory.Read.All.
+For applications, specify -AppRoleId when multiple enabled user roles exist.
+When no app roles are defined, the Default Access role is selected.
 Assignments expire after 365 days. Custom schedules and approved extensions
 are enabled. Assignment emails are enabled; access reviews are disabled.
 
@@ -49,21 +56,47 @@ is enabled by default for new and existing same-name packages, including
 discovery workbooks. Each run reads current group membership from Graph;
 recent changes may take time to appear. Set $CreateAssignments to $false
 in the script to disable it.
+Application backfill only considers direct member-user assignments for the
+selected role; group assignments and guests are excluded. Granting a package
+assignment can cause the user's direct application assignment to be removed
+when the package assignment expires. Recent assignment changes can be delayed.
 .EXAMPLE
 .\Create-AccessPackage.ps1 -CsvPath '.\access-packages.csv' -CatalogName 'Business applications' -FallbackApproverIds '11111111-1111-1111-1111-111111111111' -WhatIf
 .EXAMPLE
 .\Create-AccessPackage.ps1 -CsvPath '.\access-packages.csv' -CatalogName 'Business applications' -FallbackApproverIds '11111111-1111-1111-1111-111111111111' -DefaultAppOwnerIds '22222222-2222-2222-2222-222222222222'
+.EXAMPLE
+.\Create-AccessPackage.ps1 -ObjectId '<group or service principal object ID>' -Name 'Finance reporting' -Description 'Access to financial reports.' -CatalogName 'Business applications' -Approver1 Manager -Approver2 ResourceOwner -FallbackApproverIds '<user object ID>' -WhatIf
 #>
-[CmdletBinding(SupportsShouldProcess)]
+[CmdletBinding(SupportsShouldProcess, DefaultParameterSetName = 'File')]
 param(
-	[Parameter(Mandatory)]
+	[Parameter(Mandatory, ParameterSetName = 'File')]
 	[ValidateNotNullOrEmpty()]
 	[Alias('CsvPath')]
 	[string]$InputPath,
+	[Parameter(Mandatory, ParameterSetName = 'Single')]
+	[guid]$ObjectId,
+	[Parameter(Mandatory, ParameterSetName = 'Single')]
+	[ValidateNotNullOrEmpty()]
+	[Alias('Name')]
+	[string]$PackageName,
+	[Parameter(Mandatory, ParameterSetName = 'Single')]
+	[ValidateNotNullOrEmpty()]
+	[Alias('Description')]
+	[string]$PackageDescription,
+	[Parameter(Mandatory, ParameterSetName = 'Single')]
+	[ValidateNotNullOrEmpty()]
+	[string]$Approver1,
+	[Parameter(ParameterSetName = 'Single')]
+	[string]$Approver2,
+	[Parameter(ParameterSetName = 'Single')]
+	[string]$Approver3,
+	[Parameter(ParameterSetName = 'Single')]
+	[guid]$AppRoleId,
 	[Parameter(Mandatory)]
 	[ValidateNotNullOrEmpty()]
 	[string]$CatalogName,
 	[guid[]]$FallbackApproverIds = @(),
+	[Parameter(ParameterSetName = 'File')]
 	[guid[]]$DefaultAppOwnerIds = @()
 )
 
@@ -74,13 +107,23 @@ $CatalogName = $CatalogName.Trim()
 if (-not $CatalogName) {
 	throw 'CatalogName must not be whitespace.'
 }
-if (-not (Test-Path -LiteralPath $InputPath -PathType Leaf)) {
+$isSingle = $PSCmdlet.ParameterSetName -eq 'Single'
+if ($isSingle -and $ObjectId -eq [guid]::Empty) { throw 'ObjectId must not be the empty GUID.' }
+if ($isSingle -and ($Approver3 -and -not $Approver2)) { throw 'Approver3 requires Approver2.' }
+if (-not $isSingle -and -not (Test-Path -LiteralPath $InputPath -PathType Leaf)) {
 	throw "Input file '$InputPath' was not found."
 }
-$extension = [IO.Path]::GetExtension($InputPath)
+$extension = if ($isSingle) { '' } else { [IO.Path]::GetExtension($InputPath) }
 $isWorkbook = $extension -eq '.xlsx'
 $isDiscoveryWorkbook = $false
-if ($isWorkbook) {
+if ($isSingle) {
+	$groupColumn = 'GroupId'
+	$rows = @([pscustomobject]@{
+		'Access Package Name' = $PackageName; Description = $PackageDescription; GroupId = "$ObjectId"
+		'Approver 1 List' = $Approver1; 'Approver 2' = $Approver2; 'Approver 3' = $Approver3
+	})
+}
+elseif ($isWorkbook) {
 	if (-not (Get-Module -ListAvailable -Name ImportExcel)) {
 		throw 'Reading XLSX requires the ImportExcel module. Install it with: Install-Module ImportExcel -Scope CurrentUser'
 	}
@@ -173,6 +216,9 @@ if ($context.AuthType -eq 'Delegated') {
 		@{ Purpose = 'Read groups and count their members'; Scopes = @('Group.Read.All', 'Group.ReadWrite.All', 'Directory.Read.All', 'Directory.ReadWrite.All') },
 		@{ Purpose = 'Validate approver users'; Scopes = @('User.ReadBasic.All', 'User.Read.All', 'User.ReadWrite.All', 'Directory.Read.All', 'Directory.ReadWrite.All') }
 	)
+	if ($isSingle) {
+		$permissionAlternatives += @{ Purpose = 'Identify the single directory object and read application assignments'; Scopes = @('Directory.Read.All', 'Directory.ReadWrite.All') }
+	}
 	$missingPermissions = @(foreach ($requirement in $permissionAlternatives) {
 		if (-not @($requirement.Scopes | Where-Object { $context.Scopes -contains $_ }).Count) {
 			"  - $($requirement.Purpose): $($requirement.Scopes -join ' OR ')"
@@ -180,6 +226,8 @@ if ($context.AuthType -eq 'Delegated') {
 	})
 	if ($missingPermissions.Count) {
 		$currentScopes = if ($context.Scopes) { $context.Scopes -join ', ' } else { '(none)' }
+		$connectScopes = "'EntitlementManagement.ReadWrite.All','Group.Read.All','User.ReadBasic.All'"
+		if ($isSingle) { $connectScopes += ",'Directory.Read.All'" }
 		throw @"
 Microsoft Graph permission check failed. The current Get-MgContext is missing:
 $($missingPermissions -join [Environment]::NewLine)
@@ -188,7 +236,7 @@ Current scopes: $currentScopes
 
 Reconnect with the required delegated permissions:
 Disconnect-MgGraph
-Connect-MgGraph -Scopes 'EntitlementManagement.ReadWrite.All','Group.Read.All','User.ReadBasic.All'
+Connect-MgGraph -Scopes $connectScopes
 
 Obtain administrator consent if prompted, then rerun the script.
 These scopes do not grant Entra roles. An appropriate active role is also required; a Graph 403 can still indicate missing role permissions.
@@ -332,7 +380,7 @@ function Get-WorkbookApproverIds {
 }
 
 function Get-WorkbookApprovalStage {
-	param([string]$Text, [string]$Column, [string[]]$GroupIds)
+	param([string]$Text, [string]$Column, [string[]]$GroupIds, [string]$ServicePrincipalId)
 
 	$tokens = @($Text -split '[;,\r\n]+' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
 	if (-not $tokens.Count) { throw "$Column must specify an approver." }
@@ -347,7 +395,7 @@ function Get-WorkbookApprovalStage {
 			$hasManager = $true
 			continue
 		}
-		if ($kind -match '^(?:Resource|Group)\s+Owner(?:s)?$') {
+		if ($kind -match '^(?:Resource|Group)\s*Owner(?:s)?$') {
 			$hasOwners = $true
 			continue
 		}
@@ -357,17 +405,20 @@ function Get-WorkbookApprovalStage {
 		foreach ($id in @(Get-WorkbookApproverIds -Text $token -Column $Column)) { $null = $userIds.Add("$id") }
 	}
 	if ($hasOwners) {
-		foreach ($groupId in $GroupIds) {
-			$owners = @(Get-GraphCollection -Uri "/v1.0/groups/$groupId/owners" -Select 'id')
+		$resources = if ($ServicePrincipalId) { @(@{ Id = $ServicePrincipalId; Path = 'servicePrincipals' }) }
+			else { @($GroupIds | ForEach-Object { @{ Id = $_; Path = 'groups' } }) }
+		foreach ($ownerResource in $resources) {
+			$resourceId = $ownerResource.Id
+			$owners = @(Get-GraphCollection -Uri "/v1.0/$($ownerResource.Path)/$resourceId/owners" -Select 'id')
 			if (@($owners | Where-Object { -not $_.'@odata.type' }).Count) {
-				throw "$Column`: owner type unavailable for group '$groupId'; cannot safely resolve resource owners."
+				throw "$Column`: owner type unavailable for resource '$resourceId'; cannot safely resolve resource owners."
 			}
 			$users = @($owners | Where-Object { $_.'@odata.type' -eq '#microsoft.graph.user' })
-			if (-not $users.Count) { throw "$Column`: group '$groupId' has no human owners. Specify named approvers instead." }
+			if (-not $users.Count) { throw "$Column`: resource '$resourceId' has no human owners. Specify named approvers instead." }
 			foreach ($user in $users) {
 				$id = [guid]::Empty
 				if (-not [guid]::TryParse("$($user.id)", [ref]$id) -or $id -eq [guid]::Empty) {
-					throw "$Column`: Graph returned a group owner without a valid user ID for '$groupId'."
+					throw "$Column`: Graph returned an owner without a valid user ID for '$resourceId'."
 				}
 				$null = $userIds.Add("$id")
 			}
@@ -491,6 +542,32 @@ function Get-MemberRoleScope {
 	}
 }
 
+function Get-ApplicationResource {
+	param([string]$CatalogId, [guid]$ServicePrincipalId)
+	$resources = @(Get-GraphCollection -Uri "$baseUri/catalogs/$CatalogId/resources" `
+		-Filter "originSystem eq 'AadApplication' and originId eq '$ServicePrincipalId'" -Expand 'roles,scopes')
+	if ($resources.Count -gt 1) { throw "Multiple catalog resources match application '$ServicePrincipalId'." }
+	if ($resources.Count -eq 1) {
+		$resource = $resources[0]
+		$resource.roles = @(Get-GraphCollection -Uri "$baseUri/catalogs/$CatalogId/resourceRoles" `
+			-Filter "originSystem eq 'AadApplication' and resource/id eq '$($resource.id)'")
+		$resource
+	}
+}
+
+function Get-ApplicationRoleScope {
+	param([hashtable]$Resource, [guid]$RoleId)
+	$roles = @($Resource.roles | Where-Object { $_.originSystem -eq 'AadApplication' -and $_.originId -eq "$RoleId" })
+	$scopes = @($Resource.scopes | Where-Object { $_.isRootScope -eq $true -and $_.originSystem -eq 'AadApplication' })
+	if ($roles.Count -gt 1 -or $scopes.Count -gt 1) { throw 'Ambiguous application role or root scope in the catalog.' }
+	if ($roles.Count -eq 1 -and $scopes.Count -eq 1) {
+		@{
+			role = @{ id = $roles[0].id; originId = $roles[0].originId; originSystem = 'AadApplication'; resource = @{ id = $Resource.id } }
+			scope = @{ id = $scopes[0].id; originId = $scopes[0].originId; originSystem = 'AadApplication'; isRootScope = $true }
+		}
+	}
+}
+
 function Invoke-PackageAssignmentBackfill {
 	param([System.Collections.IDictionary]$Result, [System.Management.Automation.PSCmdlet]$Caller)
 
@@ -512,19 +589,30 @@ function Invoke-PackageAssignmentBackfill {
 			$null -eq $package.resourceRoleScopes) {
 			throw 'Graph did not return the package resource roles and scopes; no assignments submitted.'
 		}
-		# A package assignment grants every role, not just the groups named in the input.
-		$actualGroups = @{}
-		foreach ($binding in $package.resourceRoleScopes) {
-			$originId = [string]$binding.scope.originId
-			if ($binding.scope.originSystem -ne 'AadGroup' -or $binding.role.originSystem -ne 'AadGroup' -or
-				$binding.scope.isRootScope -ne $true -or $binding.role.originId -ne "Member_$originId" -or $originId -notin $Result.GroupIds) {
-				throw 'The package contains a role outside the requested group Member roles; no assignments submitted.'
+		if ($Result.ResourceType -eq 'Application') {
+			$bindings = @($package.resourceRoleScopes)
+			if ($bindings.Count -ne 1 -or $bindings[0].scope.originSystem -ne 'AadApplication' -or
+				$bindings[0].role.originSystem -ne 'AadApplication' -or $bindings[0].scope.isRootScope -ne $true -or
+				$bindings[0].scope.originId -ne $Result.ServicePrincipalId -or
+				$bindings[0].role.originId -ne $Result.ApplicationRoleId) {
+				throw 'The package does not contain exactly the requested application role and root scope; no assignments submitted.'
 			}
-			$actualGroups[$originId] = $true
 		}
-		if ($actualGroups.Count -ne $Result.GroupIds.Count) {
-			$missingGroups = @($Result.GroupIds | Where-Object { -not $actualGroups.ContainsKey($_) })
-			throw "The actual package group Member roles do not match the input. Group IDs in the input but not in the package: $($missingGroups -join ', '). Update the input after verifying the package resources; no assignments submitted."
+		else {
+			# A package assignment grants every role, not just the groups named in the input.
+			$actualGroups = @{}
+			foreach ($binding in $package.resourceRoleScopes) {
+				$originId = [string]$binding.scope.originId
+				if ($binding.scope.originSystem -ne 'AadGroup' -or $binding.role.originSystem -ne 'AadGroup' -or
+					$binding.scope.isRootScope -ne $true -or $binding.role.originId -ne "Member_$originId" -or $originId -notin $Result.GroupIds) {
+					throw 'The package contains a role outside the requested group Member roles; no assignments submitted.'
+				}
+				$actualGroups[$originId] = $true
+			}
+			if ($actualGroups.Count -ne $Result.GroupIds.Count) {
+				$missingGroups = @($Result.GroupIds | Where-Object { -not $actualGroups.ContainsKey($_) })
+				throw "The actual package group Member roles do not match the input. Group IDs in the input but not in the package: $($missingGroups -join ', '). Update the input after verifying the package resources; no assignments submitted."
+			}
 		}
 		$policies = @($package.assignmentPolicies | Where-Object { $_.displayName -eq "$($Result.Name) - Requests" })
 		if ($policies.Count -ne 1 -or -not $policies[0].id -or $policies[0].expiration.type -ne 'afterDuration' -or
@@ -548,26 +636,53 @@ function Invoke-PackageAssignmentBackfill {
 	}
 
 	$memberCounts = @{}
-	foreach ($groupId in $Result.GroupIds) {
-		Update-PackageProgress "Reading direct members for '$($Result.Name)'"
-		$groupUsers = @{}
-		foreach ($user in @(Get-MgGroupMemberAsUser -GroupId $groupId -All -Property id, userType -ConsistencyLevel eventual -CountVariable groupMemberCount -ErrorAction Stop)) {
-			if ($user.UserType -eq 'Guest') { continue }
-			$userId = [guid]::Empty
-			if ($user.UserType -ne 'Member' -or -not [guid]::TryParse($user.Id, [ref]$userId) -or $userId -eq [guid]::Empty) {
-				throw "Could not verify a direct member's user type or object ID for group '$groupId'. Check directory read permissions."
+	if ($Result.ResourceType -eq 'Application') {
+		Update-PackageProgress "Reading direct application assignments for '$($Result.Name)'"
+		foreach ($assignment in @(Get-GraphCollection -Uri "/v1.0/servicePrincipals/$($Result.ServicePrincipalId)/appRoleAssignedTo")) {
+			if ($assignment.resourceId -ne $Result.ServicePrincipalId -or -not $assignment.ContainsKey('appRoleId') -or
+				-not $assignment.principalType -or -not $assignment.principalId) {
+				throw 'Application assignment data is incomplete or refers to another application; no assignments submitted.'
 			}
-			$groupUsers["$userId"] = $true
+			$assignmentRoleId = [guid]::Empty
+			if (-not [guid]::TryParse([string]$assignment.appRoleId, [ref]$assignmentRoleId)) {
+				throw 'Application assignment has an invalid role ID; no assignments submitted.'
+			}
+			if ("$assignmentRoleId" -ne $Result.ApplicationRoleId) { continue }
+			if ($assignment.principalType -in 'Group', 'ServicePrincipal') { $Result.ApplicationNonUserAssignmentsExcluded++; continue }
+			if ($assignment.principalType -ne 'User') { throw "Unknown application assignment principal type '$($assignment.principalType)'." }
+			$userId = [guid]::Empty
+			if (-not [guid]::TryParse([string]$assignment.principalId, [ref]$userId) -or $userId -eq [guid]::Empty) {
+				throw 'Application assignment has an invalid user ID; no assignments submitted.'
+			}
+			$user = Invoke-PackageGraphRequest -Method GET -Uri "/v1.0/users/$userId`?`$select=id,userType" -OutputType Hashtable
+			if ($user.id -ne "$userId" -or $user.userType -notin 'Member', 'Guest') {
+				throw "Could not verify user type for application assignee '$userId'; no assignments submitted."
+			}
+			if ($user.userType -eq 'Member') { $memberCounts["$userId"] = 1 }
 		}
-		foreach ($userId in $groupUsers.Keys) {
-			$memberCounts[$userId] = 1 + [int]$memberCounts[$userId]
+	}
+	else {
+		foreach ($groupId in $Result.GroupIds) {
+			Update-PackageProgress "Reading direct members for '$($Result.Name)'"
+			$groupUsers = @{}
+			foreach ($user in @(Get-MgGroupMemberAsUser -GroupId $groupId -All -Property id, userType -ConsistencyLevel eventual -CountVariable groupMemberCount -ErrorAction Stop)) {
+				if ($user.UserType -eq 'Guest') { continue }
+				$userId = [guid]::Empty
+				if ($user.UserType -ne 'Member' -or -not [guid]::TryParse($user.Id, [ref]$userId) -or $userId -eq [guid]::Empty) {
+					throw "Could not verify a direct member's user type or object ID for group '$groupId'. Check directory read permissions."
+				}
+				$groupUsers["$userId"] = $true
+			}
+			foreach ($userId in $groupUsers.Keys) {
+				$memberCounts[$userId] = 1 + [int]$memberCounts[$userId]
+			}
 		}
 	}
 	$memberIndex = 0
 	foreach ($userId in @($memberCounts.Keys | Sort-Object)) {
 		$memberIndex++
 		Update-PackageProgress "Checking backfill users for '$($Result.Name)' ($memberIndex/$($memberCounts.Count))"
-		if ($memberCounts[$userId] -ne $Result.GroupIds.Count) { $Result.AssignmentPartialMembership++; continue }
+		if ($Result.ResourceType -ne 'Application' -and $memberCounts[$userId] -ne $Result.GroupIds.Count) { $Result.AssignmentPartialMembership++; continue }
 		if ($coveredUsers.ContainsKey($userId)) { $Result.AssignmentsAlreadyCovered++; continue }
 		if ($Caller.ShouldProcess("$userId on '$($Result.Name)'", 'Submit access package assignment under the 365-day Requests policy')) {
 			try {
@@ -619,6 +734,43 @@ function Update-PackageProgress {
 		PercentComplete = [int][math]::Floor(100.0 * $completed / $total)
 	}
 	Write-Progress @parameters
+}
+
+$singleApplication = $null
+$singleRoleId = $null
+if ($isSingle) {
+	$object = Invoke-PackageGraphRequest -Method GET -Uri "/v1.0/directoryObjects/$ObjectId" -OutputType Hashtable
+	if ($object.id -ne "$ObjectId") { throw "Could not verify directory object '$ObjectId'." }
+	switch ($object.'@odata.type') {
+		'#microsoft.graph.group' {
+			if ($PSBoundParameters.ContainsKey('AppRoleId')) { throw 'AppRoleId is only valid for a service principal.' }
+		}
+		'#microsoft.graph.servicePrincipal' {
+			$singleApplication = Invoke-PackageGraphRequest -Method GET -Uri "/v1.0/servicePrincipals/$ObjectId`?`$select=id,displayName,appRoles" -OutputType Hashtable
+			if ($singleApplication.id -ne "$ObjectId" -or -not $singleApplication.displayName -or
+				-not $singleApplication.ContainsKey('appRoles') -or $null -eq $singleApplication.appRoles) {
+				throw "Could not read the service principal and its app roles for '$ObjectId'."
+			}
+			$allRoles = @($singleApplication.appRoles)
+			$availableRoles = @($allRoles | Where-Object { $_.isEnabled -eq $true -and $_.allowedMemberTypes -contains 'User' })
+			if (-not $allRoles.Count) {
+				$availableRoles = @(@{ id = '00000000-0000-0000-0000-000000000000'; displayName = 'Default Access' })
+			}
+			if ($PSBoundParameters.ContainsKey('AppRoleId')) {
+				$chosen = @($availableRoles | Where-Object { $_.id -eq "$AppRoleId" })
+			}
+			else { $chosen = $availableRoles }
+			if ($chosen.Count -ne 1) {
+				$choices = @($availableRoles | ForEach-Object { "$($_.displayName) [$($_.id)]" }) -join '; '
+				throw "Select exactly one enabled user application role with -AppRoleId. Available roles: $choices"
+			}
+			$selectedId = [guid]::Empty
+			if (-not [guid]::TryParse([string]$chosen[0].id, [ref]$selectedId)) { throw 'Selected application role has an invalid ID.' }
+			$singleRoleId = "$selectedId"
+			Write-Host "Application role: $($chosen[0].displayName) [$singleRoleId]"
+		}
+		default { throw "ObjectId '$ObjectId' is not a group or service principal (type: '$($object.'@odata.type')')." }
+	}
 }
 
 $progressState = @{
@@ -675,7 +827,7 @@ $backfillNames = @{}
 $progressState.RowTimer.Start()
 
 foreach ($row in $rows) {
-	$nameColumn = if ($isWorkbook) { 'Access Package Name' } else { 'Name' }
+	$nameColumn = if ($isWorkbook -or $isSingle) { 'Access Package Name' } else { 'Name' }
 	Update-PackageProgress "Processing row $($progressState.Completed + 1): $(Get-InputText $row $nameColumn)"
 	$result = [ordered]@{
 		Name = Get-InputText $row $nameColumn
@@ -683,6 +835,10 @@ foreach ($row in $rows) {
 		GroupId = Get-InputText $row $groupColumn
 		GroupIds = @()
 		GroupNames = @()
+		ResourceType = if ($singleApplication) { 'Application' } else { 'Group' }
+		ServicePrincipalId = if ($singleApplication) { "$ObjectId" } else { $null }
+		ApplicationRoleId = $singleRoleId
+		ApplicationNonUserAssignmentsExcluded = 0
 		CatalogId = if ($catalog) { $catalog.id } else { $null }
 		AccessPackageId = $null
 		PolicyId = $null
@@ -702,7 +858,7 @@ foreach ($row in $rows) {
 	}
 	$newPackageId = $null
 	try {
-		$application = if (-not $isWorkbook) { Get-InputText $row 'Application' }
+		$application = if (-not $isWorkbook -and -not $isSingle) { Get-InputText $row 'Application' }
 		$role = Get-InputText $row 'Role'
 		$namedFromDetails = $application -and $role
 		if ($namedFromDetails) {
@@ -736,7 +892,10 @@ foreach ($row in $rows) {
 		if ($name -match '(?i)(?<![a-z0-9])(?:access[\s_-]*package|ap|sg)(?![a-z0-9])') {
 			throw "Name '$name' must not contain 'Access Package', 'AP', or 'SG'."
 		}
-		if ($isWorkbook) {
+		if ($singleApplication) {
+			$result.GroupIds = @()
+		}
+		elseif ($isWorkbook -or $isSingle) {
 			$result.GroupIds = @(Get-WorkbookGroupIds -Text $result.GroupId -Column $groupColumn | Select-Object -Unique)
 		}
 		else {
@@ -770,7 +929,7 @@ foreach ($row in $rows) {
 			$stageOne = ''
 			$stageTwo = ''
 			$stageThree = ''
-			if ($isWorkbook) {
+			if ($isWorkbook -or $isSingle) {
 				$stageOne = Get-InputText $row 'Approver 1 List'
 				if (-not $stageOne -or $stageOne -eq 'NA') { throw 'Approver 1 List must specify an approver.' }
 				$stageTwo = Get-InputText $row 'Approver 2'
@@ -798,12 +957,19 @@ foreach ($row in $rows) {
 				@{ Group = $group; RoleScope = $roleScope }
 			})
 			$result.GroupNames = @(foreach ($plan in $groupPlans) { $plan.Group.DisplayName })
-			$result.UserCount = $userCount
+			$result.UserCount = if ($singleApplication) { $null } else { $userCount }
+			$applicationPlan = $null
+			if ($singleApplication) {
+				$resource = if ($catalog) { Get-ApplicationResource -CatalogId $catalog.id -ServicePrincipalId $ObjectId } else { $null }
+				$roleScope = if ($resource) { Get-ApplicationRoleScope -Resource $resource -RoleId ([guid]$singleRoleId) } else { $null }
+				if ($resource -and -not $roleScope) { throw "Catalog application resource has no selected role/root scope. Check its provisioning state." }
+				$applicationPlan = @{ Application = $singleApplication; RoleScope = $roleScope }
+			}
 			$stageOwnerSnapshot = @()
-			if ($isWorkbook) {
+			if ($isWorkbook -or $isSingle) {
 				$stageInputs = @(@{ Column = 'Approver 1 List'; Text = $stageOne }, @{ Column = 'Approver 2'; Text = $stageTwo }, @{ Column = 'Approver 3'; Text = $stageThree })
 				$resolved = @(foreach ($inputStage in $stageInputs) {
-					if ($inputStage.Text) { Get-WorkbookApprovalStage -Text $inputStage.Text -Column $inputStage.Column -GroupIds $result.GroupIds }
+					if ($inputStage.Text) { Get-WorkbookApprovalStage -Text $inputStage.Text -Column $inputStage.Column -GroupIds $result.GroupIds -ServicePrincipalId $result.ServicePrincipalId }
 				})
 				if (@($resolved | Where-Object HasManager).Count -gt 1) {
 					throw 'Manager approval can only be selected in one approval stage.'
@@ -834,7 +1000,10 @@ foreach ($row in $rows) {
 				$stage = $stages[$i]
 				$approvers = @($stage.primaryApprovers | ForEach-Object { Get-PackageApproverLabel $_ }) -join '; '
 				$line = "Stage $($i + 1): $approvers"
-				if ($isWorkbook -and $stageOwnerSnapshot[$i]) { $line += ' (includes current group owners captured as named users)' }
+				if (($isWorkbook -or $isSingle) -and $stageOwnerSnapshot[$i]) {
+					$ownerType = if ($singleApplication) { 'application' } else { 'group' }
+					$line += " (includes current $ownerType owners captured as named users)"
+				}
 				if ($stage.fallbackPrimaryApprovers.Count) {
 					$fallbacks = @($stage.fallbackPrimaryApprovers | ForEach-Object { Get-PackageApproverLabel $_ }) -join '; '
 					$line += " (if no manager: $fallbacks)"
@@ -843,6 +1012,7 @@ foreach ($row in $rows) {
 			}) -join [Environment]::NewLine
 
 			$groupLabels = @($groupPlans | ForEach-Object { "$($_.Group.DisplayName) [$($_.Group.Id)]" }) -join '; '
+			if ($singleApplication) { $groupLabels = "Application: $($singleApplication.displayName) [$ObjectId], role [$singleRoleId]" }
 			if ($isDiscoveryWorkbook) {
 				Update-PackageProgress "Checking current discovery and package coverage for '$name'"
 				$overlappingIds = @($result.GroupIds | Where-Object { $discoveryOverlaps.ContainsKey($_) })
@@ -875,6 +1045,20 @@ foreach ($row in $rows) {
 					if (-not $catalog.id) { throw 'Graph did not return an ID for the new catalog. Check the portal before rerunning.' }
 				}
 				$result.CatalogId = $catalog.id
+				if ($applicationPlan -and -not $applicationPlan.RoleScope) {
+					$null = Send-GraphBody -Uri "$baseUri/resourceRequests" -Body @{
+						requestType = 'adminAdd'
+						resource = @{ originId = "$ObjectId"; originSystem = 'AadApplication'; displayName = $singleApplication.displayName }
+						catalog = @{ id = $catalog.id }
+					}
+					for ($attempt = 0; $attempt -lt 6; $attempt++) {
+						if ($attempt -gt 0) { Start-Sleep -Seconds 2 }
+						$resource = Get-ApplicationResource -CatalogId $catalog.id -ServicePrincipalId $ObjectId
+						$applicationPlan.RoleScope = if ($resource) { Get-ApplicationRoleScope -Resource $resource -RoleId ([guid]$singleRoleId) } else { $null }
+						if ($applicationPlan.RoleScope) { break }
+					}
+					if (-not $applicationPlan.RoleScope) { throw "The selected application role/root scope did not become available. Check the catalog before rerunning." }
+				}
 				foreach ($plan in $groupPlans) {
 					if ($plan.RoleScope) { continue }
 					$group = $plan.Group
@@ -906,6 +1090,9 @@ foreach ($row in $rows) {
 				$result.AccessPackageId = $newPackageId
 				foreach ($plan in $groupPlans) {
 					$null = Send-GraphBody -Uri "$baseUri/accessPackages/$newPackageId/resourceRoleScopes" -Body $plan.RoleScope
+				}
+				if ($applicationPlan) {
+					$null = Send-GraphBody -Uri "$baseUri/accessPackages/$newPackageId/resourceRoleScopes" -Body $applicationPlan.RoleScope
 				}
 				$policy = Send-GraphBody -Uri "$baseUri/assignmentPolicies" -Body @{
 					displayName = "$name - Requests"
@@ -982,6 +1169,7 @@ foreach ($row in $rows) {
 			Write-Warning "Assignment backfill for '$($result.Name)' failed: $($result.AssignmentBackfillError)"
 		}
 		Write-Host "Assignment backfill for '$($result.Name)': $($result.AssignmentBackfill); $($result.AssignmentsSubmitted) submitted, $($result.AssignmentsWouldSubmit) would submit, $($result.AssignmentsAlreadyCovered) already covered, $($result.AssignmentPartialMembership) not in every group, $($result.AssignmentsFailed) failed."
+		if ($singleApplication) { Write-Host "Application group/service principal assignments excluded: $($result.ApplicationNonUserAssignmentsExcluded)." }
 	}
 	$resultObject = [pscustomobject]$result
 	$results.Add($resultObject)
