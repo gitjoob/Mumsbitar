@@ -3,6 +3,9 @@
 Export Microsoft Entra directory audit events for groups listed in an Excel workbook.
 .DESCRIPTION
 Reads GroupId from a worksheet and queries Graph for each distinct group ID.
+When an audit event has no group display name, the group is read from Graph.
+GroupNameSource identifies whether the name came from the event or the current
+group object; the current name may differ from the historical name.
 The date range is inclusive and in UTC. Only events returned by the directory
 audit API with the group ID in targetResources are included, regardless of
 category. Events that do not identify the group as a target are not included.
@@ -11,8 +14,8 @@ includes the full Graph event. Reports may contain sensitive identity data.
 Audit log retention and ingestion delays limit what Graph can return.
 
 Requires Microsoft.Graph.Authentication and ImportExcel, and an existing
-Graph connection with AuditLog.Read.All. Delegated users also need an appropriate
-Entra role, such as Reports Reader.
+Graph connection with AuditLog.Read.All and Group.ReadBasic.All. Delegated users also
+need an appropriate Entra role, such as Reports Reader.
 .PARAMETER WorkbookPath
 Path to an .xlsx workbook with a GroupId column.
 .PARAMETER WorksheetName
@@ -24,7 +27,7 @@ Last date to include, in UTC, formatted yyyy-MM-dd.
 .PARAMETER OutputDirectory
 Directory for the three new reports. Defaults to the Groups/reports folder.
 .EXAMPLE
-Connect-MgGraph -Scopes 'AuditLog.Read.All'
+Connect-MgGraph -Scopes 'AuditLog.Read.All','Group.ReadBasic.All'
 .\Export-GroupAuditLogs.ps1 -WorkbookPath 'C:\Reports\Groups.xlsx' -StartDate '2026-11-01' -EndDate '2026-11-30'
 #>
 [CmdletBinding()]
@@ -66,7 +69,7 @@ if ([IO.Path]::GetExtension($WorkbookPath) -ine '.xlsx' -or -not (Test-Path -Lit
 Import-Module Microsoft.Graph.Authentication -ErrorAction Stop
 Import-Module ImportExcel -WarningAction SilentlyContinue -ErrorAction Stop
 $context = Get-MgContext
-if (-not $context) { throw "Connect to Graph first: Connect-MgGraph -Scopes 'AuditLog.Read.All'." }
+if (-not $context) { throw "Connect to Graph first: Connect-MgGraph -Scopes 'AuditLog.Read.All','Group.ReadBasic.All'." }
 $environment = Get-MgEnvironment -Name $context.Environment
 if (-not $environment.GraphEndpoint) { throw 'Could not determine the connected Graph endpoint.' }
 $base = "$($environment.GraphEndpoint.TrimEnd('/'))/v1.0"
@@ -102,6 +105,7 @@ function Protect-CsvCell {
 $records = [System.Collections.Generic.List[object]]::new()
 $groups = [System.Collections.Generic.List[object]]::new()
 $groupIndex = 0
+$missingGroupNames = 0
 Write-Warning 'Results depend on Entra audit retention and ingestion. Events without the group ID in targetResources cannot be matched.'
 foreach ($groupId in ($groupIds | Sort-Object)) {
 	$groupIndex++
@@ -111,6 +115,8 @@ foreach ($groupId in ($groupIds | Sort-Object)) {
 	$seenPages = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 	$seenEvents = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
 	$count = 0
+	$groupLookupAttempted = $false
+	$currentGroupName = $null
 	while ($uri) {
 		if (-not $uri.StartsWith("$base/", [StringComparison]::OrdinalIgnoreCase) -or -not $seenPages.Add($uri)) {
 			throw "Invalid or repeated Graph paging URL for group $groupId."
@@ -124,7 +130,34 @@ foreach ($groupId in ($groupIds | Sort-Object)) {
 			$targets = @($event.targetResources | Where-Object { [string]$_.id -eq $groupId })
 			if (-not $targets.Count) { throw "Graph returned an event without the requested group target: $($event.id)." }
 			if (-not $seenEvents.Add([string]$event.id)) { continue }
-			$records.Add([pscustomobject]@{ GroupId = $groupId; GroupName = [string]$targets[0].displayName; Event = $event })
+			$eventName = [string]$targets[0].displayName
+			$groupName = $eventName
+			$nameSource = 'Audit event'
+			if ([string]::IsNullOrWhiteSpace($eventName)) {
+				if (-not $groupLookupAttempted) {
+					$groupLookupAttempted = $true
+					try {
+						$group = Invoke-MgGraphRequest -Method GET -Uri "$base/groups/$groupId`?`$select=id,displayName" -OutputType PSObject -ErrorAction Stop
+						if ([string]$group.id -ne $groupId -or [string]::IsNullOrWhiteSpace([string]$group.displayName)) {
+							throw "Graph returned an invalid group or empty display name for '$groupId'."
+						}
+						$currentGroupName = [string]$group.displayName
+					}
+					catch [Microsoft.Graph.PowerShell.Authentication.Helpers.HttpResponseException] {
+						if ([int]$_.Exception.Response.StatusCode -ne 404) { throw }
+						Write-Warning "Group '$groupId' was not found in Graph; its current display name is unavailable."
+					}
+				}
+				if ($currentGroupName) {
+					$groupName = $currentGroupName
+					$nameSource = 'Current group'
+				} else {
+					$groupName = ''
+					$nameSource = 'Unavailable'
+					$missingGroupNames++
+				}
+			}
+			$records.Add([pscustomobject]@{ GroupId = $groupId; GroupName = $groupName; GroupNameSource = $nameSource; Event = $event })
 			$count++
 		}
 		$uri = [string]$response.'@odata.nextLink'
@@ -133,6 +166,9 @@ foreach ($groupId in ($groupIds | Sort-Object)) {
 	Write-Host "[$groupIndex/$($groupIds.Count)] $groupId : $count event(s)"
 }
 Write-Progress -Activity 'Reading group audit logs' -Completed
+if ($missingGroupNames) {
+	Write-Warning "$missingGroupNames event(s) have no group display name in the audit event or current Graph group."
+}
 
 $rows = @(
 	foreach ($record in $records) {
@@ -150,6 +186,7 @@ $rows = @(
 			ActivityDateTimeUtc = Protect-CsvCell $event.activityDateTime
 			GroupId = $record.GroupId
 			GroupName = Protect-CsvCell $record.GroupName
+			GroupNameSource = $record.GroupNameSource
 			Activity = Protect-CsvCell $event.activityDisplayName
 			Category = Protect-CsvCell $event.category
 			OperationType = Protect-CsvCell $event.operationType
@@ -185,18 +222,18 @@ $jsonPath = Join-Path $output "$name.json"
 $htmlPath = Join-Path $output "$name.html"
 if ($rows.Count) { $rows | Export-Csv -LiteralPath $csvPath -NoTypeInformation -Encoding UTF8 }
 else {
-	$header = '"ActivityDateTimeUtc","GroupId","GroupName","Activity","Category","OperationType","Result","ResultReason","InitiatedByName","InitiatedByUserPrincipalName","InitiatedById","InitiatedByAppId","OtherTargets","LoggedByService","CorrelationId","AuditEventId","TargetResourcesJson","AdditionalDetailsJson"'
+	$header = '"ActivityDateTimeUtc","GroupId","GroupName","GroupNameSource","Activity","Category","OperationType","Result","ResultReason","InitiatedByName","InitiatedByUserPrincipalName","InitiatedById","InitiatedByAppId","OtherTargets","LoggedByService","CorrelationId","AuditEventId","TargetResourcesJson","AdditionalDetailsJson"'
 	Set-Content -LiteralPath $csvPath -Value $header -Encoding UTF8
 }
 ConvertTo-Json -InputObject $report -Depth 50 | Set-Content -LiteralPath $jsonPath -Encoding UTF8
-$summary = "UTC dates: $StartDate to $EndDate (inclusive). Groups: $($groups.Count). Events: $($records.Count). Only audit events identifying a group target are included; retention and ingestion delays apply."
+$summary = "UTC dates: $StartDate to $EndDate (inclusive). Groups: $($groups.Count). Events: $($records.Count). Only audit events identifying a group target are included; retention and ingestion delays apply. Current group names may not be historical."
 $html = @(
 	'<!DOCTYPE html><html><head><meta charset="utf-8"><title>Group audit logs</title>'
 	'<style>body{font-family:Arial,sans-serif;margin:2em}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:6px;text-align:left;vertical-align:top}th{background:#eee}</style></head><body>'
 	'<h1>Group audit logs</h1>'
 	"<p>$([Net.WebUtility]::HtmlEncode($summary))</p>"
 	if ($rows.Count) {
-		$rows | Select-Object ActivityDateTimeUtc,GroupId,GroupName,Activity,Result,InitiatedByName,InitiatedByUserPrincipalName,OtherTargets,AuditEventId |
+		$rows | Select-Object ActivityDateTimeUtc,GroupId,GroupName,GroupNameSource,Activity,Result,InitiatedByName,InitiatedByUserPrincipalName,OtherTargets,AuditEventId |
 			ConvertTo-Html -Fragment
 	} else { '<p>No matching events were returned.</p>' }
 	'</body></html>'
