@@ -131,6 +131,45 @@ Describe 'Discovery workbook export' {
 		finally { Close-ExcelPackage -ExcelPackage $metadata -NoSave }
 	}
 
+	It 'exports group-only roots with only root resources and group source metadata' {
+		$script:fixture.SchemaVersion = 3
+		$script:fixture.Remove('ServicePrincipalId')
+		$script:fixture.Remove('Applications')
+		$script:fixture.RootGroupIds = @($script:root, $script:other)
+		$script:fixture | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:input
+		& $script:exportPath -DiscoveryPath $script:input -WorkbookPath $script:output
+		$rows = @(Import-Excel -Path $script:output -WorksheetName Packages)
+		$rows | Should -HaveCount 2
+		foreach ($row in $rows) {
+			$row.GroupId | Should -Be $row.'Discovery RootGroupId'
+			$row.'Discovery ServicePrincipalId' | Should -BeNullOrEmpty
+			$row.Description | Should -Match 'does not add them to nested groups'
+			$row.Description | Should -Match 'Application B'
+		}
+		$excel = Open-ExcelPackage -Path $script:output
+		try {
+			$metadata = $excel.Workbook.Worksheets['Discovery metadata']
+			$metadata.Cells[1, 2].Value | Should -Be '6'
+			$metadata.Cells[2, 1].Value | Should -Be 'Root group ID'
+			@($metadata.Cells[2, 2].Value, $metadata.Cells[3, 2].Value) | Should -Contain $script:root
+		}
+		finally { Close-ExcelPackage -ExcelPackage $excel -NoSave }
+	}
+
+	It 'warns when a mixed export contains independent groups not proposed as roots' {
+		$script:fixture.SchemaVersion = 2
+		$script:fixture.Remove('ServicePrincipalId')
+		$script:fixture.IndependentGroupIds = @($script:other)
+		$script:fixture | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:input
+		$warnings = @()
+		& $script:exportPath -DiscoveryPath $script:input -WorkbookPath $script:output `
+			-WarningAction SilentlyContinue -WarningVariable warnings
+		@($warnings | Where-Object { "$_" -match 'mixed discovery export' }) | Should -HaveCount 1
+		$rows = @(Import-Excel -Path $script:output -WorksheetName Packages)
+		$rows | Should -HaveCount 1
+		$rows[0].GroupId | Should -Be $script:root
+	}
+
 	It 'keeps shared descendants in separate root packages' {
 		$script:fixture.Applications[0].GroupIds = @($script:root, $script:other)
 		$script:fixture | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $script:input

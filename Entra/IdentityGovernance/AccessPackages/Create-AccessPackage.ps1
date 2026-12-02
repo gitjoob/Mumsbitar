@@ -153,24 +153,30 @@ elseif ($isWorkbook) {
 		try {
 			$metadata = $package.Workbook.Worksheets['Discovery metadata']
 			$metadataVersion = "$($metadata.Cells[1, 2].Value)"
-			if ($metadata.Cells[1, 1].Value -ne 'Discovery workbook version' -or $metadataVersion -notin @('1', '2', '3', '4', '5') -or
+			if ($metadata.Cells[1, 1].Value -ne 'Discovery workbook version' -or $metadataVersion -notin @('1', '2', '3', '4', '5', '6', '7') -or
 				-not $metadata.Dimension -or $metadata.Dimension.End.Row -lt 2) {
 				throw 'Discovery workbook metadata is invalid.'
 			}
 			$discoveryApplicationIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+			$discoveryRootIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+			$groupOnlyDiscovery = $metadataVersion -in '6', '7'
 			for ($rowIndex = 2; $rowIndex -le $metadata.Dimension.End.Row; $rowIndex++) {
-				if ($metadata.Cells[$rowIndex, 1].Value -ne 'Service principal ID') {
-					throw 'Discovery workbook metadata is missing a service principal ID.'
+				$expectedLabel = if ($groupOnlyDiscovery) { 'Root group ID' } else { 'Service principal ID' }
+				if ($metadata.Cells[$rowIndex, 1].Value -ne $expectedLabel) {
+					throw "Discovery workbook metadata is missing a $expectedLabel."
 				}
 				$applicationId = [guid]::Empty
 				if (-not [guid]::TryParse([string]$metadata.Cells[$rowIndex, 2].Value, [ref]$applicationId) -or
-					$applicationId -eq [guid]::Empty -or -not $discoveryApplicationIds.Add("$applicationId")) {
-					throw 'Discovery workbook metadata contains a duplicate or invalid service principal ID.'
+					$applicationId -eq [guid]::Empty) {
+					throw "Discovery workbook metadata contains an invalid $expectedLabel."
 				}
+				$added = if ($groupOnlyDiscovery) { $discoveryRootIds.Add("$applicationId") } else { $discoveryApplicationIds.Add("$applicationId") }
+				if (-not $added) { throw "Discovery workbook metadata contains a duplicate $expectedLabel." }
 			}
 			if (($metadataVersion -eq '1' -and $discoveryApplicationIds.Count -ne 1) -or
 				($metadataVersion -eq '2' -and $discoveryApplicationIds.Count -lt 2) -or
-				($metadataVersion -in '3', '4', '5' -and $discoveryApplicationIds.Count -lt 1)) {
+				($metadataVersion -in '3', '4', '5' -and $discoveryApplicationIds.Count -lt 1) -or
+				($groupOnlyDiscovery -and $discoveryRootIds.Count -lt 1)) {
 				throw 'Discovery workbook metadata does not match its version.'
 			}
 		}
@@ -787,18 +793,29 @@ if ($isDiscoveryWorkbook) {
 	foreach ($row in $rows) {
 		$rowApplication = [guid]::Empty
 		$root = [guid]::Empty
-		if (-not [guid]::TryParse((Get-InputText $row 'Discovery ServicePrincipalId'), [ref]$rowApplication) -or
-			-not $discoveryApplicationIds.Contains("$rowApplication") -or
-			-not [guid]::TryParse((Get-InputText $row 'Discovery RootGroupId'), [ref]$root) -or $root -eq [guid]::Empty) {
-			throw 'Each discovery workbook row must retain its original application and root group IDs.'
+		$appText = Get-InputText $row 'Discovery ServicePrincipalId'
+		$validSource = if ($groupOnlyDiscovery) { -not $appText }
+			else { [guid]::TryParse($appText, [ref]$rowApplication) -and $discoveryApplicationIds.Contains("$rowApplication") }
+		if (-not $validSource -or -not [guid]::TryParse((Get-InputText $row 'Discovery RootGroupId'), [ref]$root) -or
+			$root -eq [guid]::Empty -or ($metadataVersion -eq '6' -and -not $discoveryRootIds.Contains("$root"))) {
+			throw 'Each discovery workbook row must retain valid source and root group IDs matching its metadata.'
 		}
 		foreach ($id in @(Get-WorkbookGroupIds -Text (Get-InputText $row 'GroupId') -Column 'GroupId' | Select-Object -Unique)) {
-			if ($groupOwners.ContainsKey($id) -and $metadataVersion -notin '3', '5') { $discoveryOverlaps[$id] = $true }
+			if ($groupOwners.ContainsKey($id) -and $metadataVersion -notin '3', '5', '6') { $discoveryOverlaps[$id] = $true }
 			else { $groupOwners[$id] = $true }
 		}
 	}
 	$reviewScript = Join-Path (Split-Path $PSScriptRoot -Parent) 'AccessReviews/Create-AccessReview.ps1'
 	$currentDiscoveries = @{}
+	if ($groupOnlyDiscovery) {
+		try {
+			Update-PackageProgress 'Refreshing group discovery'
+			Write-Host 'Refreshing group discovery (read-only; no access reviews will be created).'
+			$currentGroupDiscovery = Get-CurrentGroupPackageDiscovery -RootGroupIds @($discoveryRootIds | Sort-Object) `
+				-ReviewScriptPath $reviewScript -TemporaryParent ([IO.Path]::GetDirectoryName($workbookPath))
+		}
+		catch { throw "Unable to refresh group discovery; no packages were created. $($_.Exception.Message)" }
+	}
 	foreach ($applicationId in $discoveryApplicationIds) {
 		try {
 			Update-PackageProgress "Refreshing discovery for application '$applicationId'"
@@ -1021,12 +1038,12 @@ foreach ($row in $rows) {
 					$result.Reason = "Groups are shared with another workbook row: $($overlappingIds -join ', ')."
 				}
 				else {
-					$rowApplication = [guid](Get-InputText $row 'Discovery ServicePrincipalId')
-					$currentDiscovery = $currentDiscoveries["$rowApplication"]
+					$rowApplication = if ($groupOnlyDiscovery) { [guid]::Empty } else { [guid](Get-InputText $row 'Discovery ServicePrincipalId') }
+					$currentDiscovery = if ($groupOnlyDiscovery) { $currentGroupDiscovery } else { $currentDiscoveries["$rowApplication"] }
 					$coverage = Test-DiscoveryPackageCandidate -Discovery $currentDiscovery `
 						-RootGroupId ([guid](Get-InputText $row 'Discovery RootGroupId')) -GroupIds $result.GroupIds `
-						-ServicePrincipalId $rowApplication -AllowSharedGroups:($metadataVersion -in '3', '4', '5') `
-						-SingleGroup:($metadataVersion -eq '4') -RootOnly:($metadataVersion -eq '5')
+						-ServicePrincipalId $rowApplication -AllowSharedGroups:($metadataVersion -in '3', '4', '5', '6', '7') `
+						-SingleGroup:($metadataVersion -in '4', '7') -RootOnly:($metadataVersion -in '5', '6')
 					if ($coverage.Status -ne 'Ready') { $result.Status = $coverage.Status; $result.Reason = $coverage.Reason }
 				}
 			}

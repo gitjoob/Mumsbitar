@@ -11,6 +11,13 @@ function Get-PackageDiscoveryCandidates {
 	elseif ($Data.SchemaVersion -eq 2) {
 		if ($applications.Count -lt 1) { throw 'Discovery export contains no applications.' }
 	}
+	elseif ($Data.SchemaVersion -eq 3) {
+		if ($Data.ServicePrincipalId -or @($Data.Applications | Where-Object { $_ }).Count) {
+			throw 'Group discovery export must not contain application sources.'
+		}
+		if (-not @($Data.RootGroupIds | Where-Object { $_ }).Count) { throw 'Group discovery export contains no root groups.' }
+		$applications = @([pscustomobject]@{ ServicePrincipalId = $null; ServicePrincipalName = $null; GroupIds = @($Data.RootGroupIds) })
+	}
 	else { throw "Unsupported discovery export version '$($Data.SchemaVersion)'." }
 	$groups = @{}
 	foreach ($group in $Data.Groups) {
@@ -24,8 +31,9 @@ function Get-PackageDiscoveryCandidates {
 	$applicationIds = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 	foreach ($application in $applications) {
 		$appId = [guid]::Empty
-		if (-not [guid]::TryParse([string]$application.ServicePrincipalId, [ref]$appId) -or $appId -eq [guid]::Empty -or
-			-not $applicationIds.Add("$appId")) { throw 'Discovery export contains a duplicate or invalid service principal ID.' }
+		if ($Data.SchemaVersion -ne 3 -and (
+			-not [guid]::TryParse([string]$application.ServicePrincipalId, [ref]$appId) -or $appId -eq [guid]::Empty -or
+			-not $applicationIds.Add("$appId"))) { throw 'Discovery export contains a duplicate or invalid service principal ID.' }
 		if ($Data.SchemaVersion -eq 1) {
 			$topLevelAppId = [guid]::Empty
 			if (-not [guid]::TryParse([string]$Data.ServicePrincipalId, [ref]$topLevelAppId) -or
@@ -52,7 +60,7 @@ function Get-PackageDiscoveryCandidates {
 				}
 			}
 			$candidates.Add([pscustomobject]@{
-				ServicePrincipalId = "$appId"
+				ServicePrincipalId = if ($Data.SchemaVersion -eq 3) { $null } else { "$appId" }
 				ServicePrincipalName = [string]$application.ServicePrincipalName
 				Root = "$root"; GroupIds = @($seen | Sort-Object); Status = 'Ready'; Reason = ''; Description = ''
 			})
@@ -74,6 +82,7 @@ function Get-PackageDiscoveryCandidates {
 	[pscustomobject]@{
 		ServicePrincipalId = if ($applicationIds.Count -eq 1) { @($applicationIds)[0] } else { $null }
 		ServicePrincipalIds = @($applicationIds | Sort-Object)
+		RootGroupIds = if ($Data.SchemaVersion -eq 3) { @($Data.RootGroupIds | ForEach-Object { ([guid]$_).ToString() } | Sort-Object) } else { @() }
 		Groups = $groups
 		Candidates = $candidates.ToArray()
 	}
@@ -213,6 +222,38 @@ function Get-CurrentPackageDiscovery {
 	}
 }
 
+function Get-CurrentGroupPackageDiscovery {
+	param([Parameter(Mandatory)][string[]]$RootGroupIds, [Parameter(Mandatory)][string]$ReviewScriptPath,
+		[Parameter(Mandatory)][string]$TemporaryParent)
+	$directory = Join-Path $TemporaryParent ('.package-discovery-' + [guid]::NewGuid().ToString())
+	$path = Join-Path $directory 'discovery.json'
+	$csv = Join-Path $directory 'groups.csv'
+	$createdDirectory = $false
+	try {
+		$null = New-Item -ItemType Directory -Path $directory -WhatIf:$false -ErrorAction Stop
+		$createdDirectory = $true
+		@($RootGroupIds | ForEach-Object { [pscustomobject]@{ GroupId = $_ } }) |
+			Export-Csv -LiteralPath $csv -NoTypeInformation -Encoding UTF8 -WhatIf:$false
+		$null = @(& $ReviewScriptPath -CsvPath $csv -ReviewerType ResourceOwner `
+			-DiscoveryOutputPath $path -WhatIf -QuietDiscovery -ErrorAction Stop 6>$null)
+		if (-not [IO.File]::Exists($path)) { throw 'The review preview did not produce complete group discovery data.' }
+		$data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+		if ($data.SchemaVersion -ne 3) { throw 'The refreshed discovery is not a group-only export.' }
+		$discovery = Get-PackageDiscoveryCandidates -Data $data -AllowSharedGroups
+		if (@(Compare-Object @($RootGroupIds | Sort-Object) @($discovery.RootGroupIds | Sort-Object)).Count) {
+			throw 'The refreshed group roots do not match the workbook metadata.'
+		}
+		$discovery
+	}
+	finally {
+		if ($createdDirectory) {
+			if ([IO.File]::Exists($path)) { [IO.File]::Delete($path) }
+			if ([IO.File]::Exists($csv)) { [IO.File]::Delete($csv) }
+			[IO.Directory]::Delete($directory)
+		}
+	}
+}
+
 function Test-DiscoveryPackageCandidate {
 	param(
 		[Parameter(Mandatory)][object]$Discovery,
@@ -230,9 +271,9 @@ function Test-DiscoveryPackageCandidate {
 				throw 'The workbook must contain only its original discovered root group. Regenerate the workbook.'
 			}
 			$candidate = @($Discovery.Candidates | Where-Object {
-				$_.Root -eq "$RootGroupId" -and (-not $ServicePrincipalId -or $_.ServicePrincipalId -eq "$ServicePrincipalId")
+				$_.Root -eq "$RootGroupId" -and (-not $ServicePrincipalId -or $ServicePrincipalId -eq [guid]::Empty -or $_.ServicePrincipalId -eq "$ServicePrincipalId")
 			})
-			if ($candidate.Count -ne 1) { throw 'The root is no longer directly assigned to the application.' }
+			if ($candidate.Count -ne 1) { throw 'The root is no longer in the source discovery.' }
 			if ($candidate[0].Status -ne 'Ready') { throw $candidate[0].Reason }
 		}
 		elseif ($SingleGroup) {
@@ -240,14 +281,14 @@ function Test-DiscoveryPackageCandidate {
 				throw 'The workbook must contain exactly its original discovered group. Regenerate the workbook.'
 			}
 			$reachable = @($Discovery.Candidates | Where-Object {
-				(-not $ServicePrincipalId -or $_.ServicePrincipalId -eq "$ServicePrincipalId") -and
+				(-not $ServicePrincipalId -or $ServicePrincipalId -eq [guid]::Empty -or $_.ServicePrincipalId -eq "$ServicePrincipalId") -and
 					$_.GroupIds -contains "$RootGroupId"
 			})
-			if (-not $reachable.Count) { throw 'The group is no longer in the application discovery. Regenerate the workbook.' }
+			if (-not $reachable.Count) { throw 'The group is no longer in the source discovery. Regenerate the workbook.' }
 		}
 		else {
 			$candidate = @($Discovery.Candidates | Where-Object {
-				$_.Root -eq "$RootGroupId" -and (-not $ServicePrincipalId -or $_.ServicePrincipalId -eq "$ServicePrincipalId")
+				$_.Root -eq "$RootGroupId" -and (-not $ServicePrincipalId -or $ServicePrincipalId -eq [guid]::Empty -or $_.ServicePrincipalId -eq "$ServicePrincipalId")
 			})
 			if ($candidate.Count -ne 1) { throw 'The root is no longer directly assigned to the application.' }
 			if ($candidate[0].Status -ne 'Ready') { throw $candidate[0].Reason }

@@ -131,7 +131,7 @@ time and verify delivery in Entra before retrying uncertain requests.
 Install `ImportExcel` once in the PowerShell environment you use to run the
 script. Excel itself is not required.
 
-### Draft packages from application discovery
+### Draft packages from application or group discovery
 
 The discovery workflow keeps access-review and package creation separate.
 Run these commands from the `IdentityGovernance` directory after connecting:
@@ -145,6 +145,10 @@ Connect-MgGraph -Scopes 'AccessReview.ReadWrite.All','Application.Read.All','Gro
 
 # Or multiple applications in a CSV with a ServicePrincipalId column:
 .\AccessReviews\Create-AccessReview.ps1 -CsvPath '.\applications.csv' `
+    -ReviewerType ResourceOwner -WhatIf -DiscoveryOutputPath '.\discovery.json'
+
+# Or a CSV containing a GroupId column and one group object ID per row:
+.\AccessReviews\Create-AccessReview.ps1 -CsvPath '.\groups.csv' `
     -ReviewerType ResourceOwner -WhatIf -DiscoveryOutputPath '.\discovery.json'
 
 .\AccessPackages\Export-DiscoveryAccessPackages.ps1 -DiscoveryPath '.\discovery.json' `
@@ -163,11 +167,15 @@ The first command produces the normal access-review creation preview and a
 structured discovery file; it does not create access reviews. The CSV form
 includes all service principals from its `ServicePrincipalId` rows in one
 combined workbook; each package row retains its originating application ID.
+For a group-only CSV, each listed group is an independent discovery root.
+For mixed application and group CSVs, the workbook proposes packages only for
+application-assigned roots; run a separate group-only discovery to include the
+independent group rows. A warning identifies this limitation.
 Both files and the workbook require new filenames. Store them in a private
 directory: they contain application and group information. Discovery records
 direct-user counts but not user membership lists.
 
-By default, each directly assigned root proposes one package with only the root
+By default, each discovered root proposes one package with only the root
 group as a Member resource. The package adds assigned users to the root only;
 it does not add them to nested groups. Nested groups in the root's membership
 hierarchy, and their existing members' transitive membership in the root, are
@@ -184,17 +192,18 @@ directory role.
 
 With `-OnePackagePerGroup`, each unique discovered root or nested group has its
 own package containing only that group, including groups with no direct users.
-A group shared by roots or applications produces one package; the first
-discovered application's ID is retained as its discovery source. Its suggested
-package name uses that application's name, but nested-group discovery does not
+A group shared by roots or applications produces one package. For application
+discovery, the first discovered application's ID is retained as its source and
+its suggested package name uses that application's name, but nested-group discovery does not
 prove that group is directly assigned to the application or that its members
 have effective application access. The description identifies the group but
 does not list its applications. This mode does not request group application
 assignments and does not require `Directory.Read.All` for that lookup. Other
 discovery, package-creation and backfill permissions still apply. Before
-creation, the group's presence in the source application's discovery is rechecked.
+creation, the group's presence in the source application's discovery, or in one
+of the group-only source roots, is rechecked.
 
-The `Topology` sheet shows each discovered application-assigned root and its
+The `Topology` sheet shows each discovered root and its
 nested descendants, including candidates that are not ready. A group can appear
 under multiple roots; this sheet is not a list of all applications the groups
 affect. Check `Manual review` for failed or uncertain checks, correct suggested
@@ -206,7 +215,7 @@ does not verify privileges or detect every privileged group. Review and edit the
 suggestion: the `Role` value is included in the published description. Unknown
 values are left blank. Blocked rows are not imported; resolve them and
 regenerate the workbook. Retain the discovery ID columns and `Discovery metadata`
-sheet. Descriptions in version 3, 4 and 5 workbooks may be rewritten freely;
+sheet. Descriptions in version 3 through 7 workbooks may be rewritten freely;
 creation validates group IDs and package resources independently of the prose.
 It does not verify that edited descriptions reflect current group names or
 application assignments. Review those claims before publishing.
@@ -233,9 +242,11 @@ read cannot be verified, candidates stay in `Manual review`. App-only package
 creation still requires the separate write, group, user, directory and
 access-review permissions needed by the creation and discovery steps.
 
-On each package run the script refreshes discovery once, compares each row with
-the current root and descendants, and rechecks package coverage before creating
-that row. The refresh is read-only: it suppresses review-creation previews and
+On each package run the script refreshes the source applications or group roots,
+validates each row against the current discovery, and rechecks package coverage
+before creating that row. For root-only packages, changes to nested groups do
+not block creation, so regenerate the workbook to update its descriptions. The
+refresh is read-only: it suppresses review-creation previews and
 routine nested output, but retains warnings and errors. No access reviews are
 created, including during a live package run.
 Default backfill applies to newly created packages and existing same-name packages

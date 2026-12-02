@@ -179,13 +179,36 @@ Describe 'Unified access review creation and local logging' {
 		$script:fixture.Bodies | Should -HaveCount 0
 	}
 
-	It 'requires a service-principal CSV row when exporting discovery' {
+	It 'exports group-only CSV roots and nested topology without creating reviews' {
+		Set-NestedGroupFixture
 		$csv = Join-Path $script:testScriptRoot 'groups.csv'
 		$path = Join-Path $script:testScriptRoot 'discovery.json'
-		"GroupId`n$script:groupId" | Set-Content -LiteralPath $csv
-		{ & $script:testScript -CsvPath $csv -DiscoveryOutputPath $path -WhatIf } |
-			Should -Throw '*requires at least one ServicePrincipalId row*'
-		[IO.File]::Exists($path) | Should -BeFalse
+		$second = '77777777-7777-7777-7777-777777777777'
+		$script:fixture.Children[$second] = @('44444444-4444-4444-4444-444444444444')
+		"GroupId`n$script:groupId`n$second" | Set-Content -LiteralPath $csv
+		$null = @(& $script:testScript -CsvPath $csv -ReviewerType ResourceOwner -DiscoveryOutputPath $path -WhatIf -WarningAction SilentlyContinue)
+		$data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+		$data.SchemaVersion | Should -Be 3
+		$data.RootGroupIds | Should -Be @($script:groupId, $second)
+		$data.Groups | Should -HaveCount 3
+		@($data.Groups | Where-Object Id -eq $second)[0].ChildIds | Should -Contain '44444444-4444-4444-4444-444444444444'
+		$script:fixture.Bodies | Should -HaveCount 0
+		@(Get-RunLogs) | Should -HaveCount 0
+	}
+
+	It 'warns that independent group rows in mixed discovery need a separate export' {
+		$csv = Join-Path $script:testScriptRoot 'mixed.csv'
+		$path = Join-Path $script:testScriptRoot 'discovery.json'
+		$independent = '77777777-7777-7777-7777-777777777777'
+		"GroupId,ServicePrincipalId`n,aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa`n$independent," | Set-Content -LiteralPath $csv
+		$warnings = @()
+		$null = @(& $script:testScript -CsvPath $csv -ReviewerType ResourceOwner -DiscoveryOutputPath $path -WhatIf `
+			-WarningAction SilentlyContinue -WarningVariable warnings)
+		@($warnings | Where-Object { "$_" -match 'Mixed CSV discovery' }) | Should -HaveCount 1
+		$data = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+		$data.SchemaVersion | Should -Be 2
+		$data.IndependentGroupIds | Should -Contain $independent
+		$script:fixture.Bodies | Should -HaveCount 0
 	}
 
 	It 'rejects discovery export in a live run or to an existing file' {

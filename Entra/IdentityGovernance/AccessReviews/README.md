@@ -34,11 +34,11 @@ Remove `-WhatIf` only after checking the results.
 
 For the separate discovery-to-access-package workflow, an application WhatIf
 run can also write a new `-DiscoveryOutputPath` JSON file alongside its
-`-HtmlReportPath`. A CSV WhatIf run can do the same when it contains at least
-one `ServicePrincipalId` row; the resulting discovery includes those
-applications in one export. Both formats contain discovered group relationships
-and direct user counts, not user membership lists. See the
-[access-package workflow](../AccessPackages/README.md#draft-packages-from-application-discovery)
+`-HtmlReportPath`. A CSV WhatIf run can export either service principals or
+group roots. In a mixed CSV, package suggestions use application-assigned
+roots only; export the group rows separately in a group-only CSV. The exports
+contain discovered group relationships and direct user counts, not user membership lists. See the
+[access-package workflow](../AccessPackages/README.md#draft-packages-from-application-or-group-discovery)
 for permissions, workbook preparation and duplicate safeguards.
 
 ## Reviewers and stages

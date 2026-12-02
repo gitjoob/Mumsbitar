@@ -28,9 +28,9 @@ With WhatIf, only this explicitly requested file is written. Never overwrites fi
 Disable automatic reminder emails for newly created reviews. Initial notification
 emails remain enabled. Existing reviews are never modified.
 .PARAMETER DiscoveryOutputPath
-Optional new JSON file containing complete application group discovery. Use with
--WhatIf and either application mode or CSV containing service-principal rows.
-CSV exports use a combined multi-application format; no user membership lists.
+Optional new JSON file containing group discovery. Use with -WhatIf and either
+application mode or a CSV containing service principals or only groups.
+Exports contain no user membership lists.
 .PARAMETER QuietDiscovery
 Suppress routine discovery output and review WhatIf messages. Requires
 DiscoveryOutputPath and WhatIf. Warnings and errors remain visible.
@@ -504,8 +504,9 @@ if ($PSCmdlet.ParameterSetName -eq 'Csv') {
 	if ($inputTargets.Count -eq 0) {
 		throw 'The CSV file contains no targets.'
 	}
-	if ($DiscoveryOutputPath -and -not @($inputTargets | Where-Object ServicePrincipalId).Count) {
-		throw 'DiscoveryOutputPath requires at least one ServicePrincipalId row in the CSV file.'
+	if ($DiscoveryOutputPath -and @($inputTargets | Where-Object ServicePrincipalId).Count -and
+		@($inputTargets | Where-Object GroupId).Count) {
+		Write-Warning 'Mixed CSV discovery proposes packages from application-assigned groups only. Export group rows separately with a group-only CSV to include them as independent roots.'
 	}
 	if (@($inputTargets | Where-Object ServicePrincipalId).Count) {
 		Import-Module Microsoft.Graph.Applications
@@ -1459,10 +1460,18 @@ finally {
 					Groups = $discoveryGroups
 				}
 			}
-			else {
+			elseif (@($inputTargets | Where-Object ServicePrincipalId).Count) {
 				$discoveryDocument = [ordered]@{
 					SchemaVersion = 2
 					Applications = @($reportRun.Applications)
+					IndependentGroupIds = @($inputTargets | Where-Object GroupId | ForEach-Object { "$($_.GroupId)" })
+					Groups = $discoveryGroups
+				}
+			}
+			else {
+				$discoveryDocument = [ordered]@{
+					SchemaVersion = 3
+					RootGroupIds = @($inputTargets | ForEach-Object { "$($_.GroupId)" })
 					Groups = $discoveryGroups
 				}
 			}

@@ -30,9 +30,14 @@ if ([IO.Path]::GetExtension($outputPath) -ne '.xlsx') { throw 'WorkbookPath must
 if ([IO.File]::Exists($outputPath) -or [IO.Directory]::Exists($outputPath)) { throw "Workbook output already exists: '$outputPath'." }
 if (-not [IO.Directory]::Exists([IO.Path]::GetDirectoryName($outputPath))) { throw 'Workbook output directory does not exist.' }
 $data = Get-Content -LiteralPath $inputPath -Raw | ConvertFrom-Json
+if (@($data.IndependentGroupIds | Where-Object { $_ }).Count) {
+	Write-Warning 'This mixed discovery export proposes packages from application-assigned groups only. Export its independent group rows separately using a group-only CSV.'
+}
 $discovery = Get-PackageDiscoveryCandidates -Data $data -AllowSharedGroups
 $applicationIds = @($discovery.ServicePrincipalIds)
-$workbookVersion = if ($OnePackagePerGroup) { 4 } else { 5 }
+$groupOnly = $data.SchemaVersion -eq 3
+$workbookVersion = if ($groupOnly) { if ($OnePackagePerGroup) { 7 } else { 6 } }
+	elseif ($OnePackagePerGroup) { 4 } else { 5 }
 $groups = $discovery.Groups
 $candidates = if ($OnePackagePerGroup) {
 	$seenGroups = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -100,9 +105,11 @@ try {
 	$metadata = $excel.Workbook.Worksheets.Add('Discovery metadata')
 	$metadata.Cells[1, 1].Value = 'Discovery workbook version'
 	$metadata.Cells[1, 2].Value = "$workbookVersion"
-	for ($i = 0; $i -lt $applicationIds.Count; $i++) {
-		$metadata.Cells[($i + 2), 1].Value = 'Service principal ID'
-		$metadata.Cells[($i + 2), 2].Value = "$($applicationIds[$i])"
+	$metadataIds = @(if ($groupOnly) { $discovery.RootGroupIds } else { $applicationIds })
+	$metadataLabel = if ($groupOnly) { 'Root group ID' } else { 'Service principal ID' }
+	for ($i = 0; $i -lt $metadataIds.Count; $i++) {
+		$metadata.Cells[($i + 2), 1].Value = $metadataLabel
+		$metadata.Cells[($i + 2), 2].Value = "$($metadataIds[$i])"
 	}
 	$columns = @('Role', 'Brand', 'Region', 'Potential Teams', 'GroupId', 'Description', 'Access Package Name',
 		'Approver 1 List', 'Approver 2', 'Approver 3', 'Discovery ServicePrincipalId', 'Discovery RootGroupId', 'Action required')

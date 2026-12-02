@@ -81,6 +81,22 @@ Describe 'Discovery package creation safeguards' {
 		foreach ($candidate in $discovery.Candidates) { $candidate.GroupIds | Should -Contain $script:child }
 	}
 
+	It 'validates group-only roots and their shared descendants without application IDs' {
+		$script:data.SchemaVersion = 3
+		$script:data.PSObject.Properties.Remove('ServicePrincipalId')
+		$script:data.PSObject.Properties.Remove('Applications')
+		$script:data | Add-Member -NotePropertyName RootGroupIds -NotePropertyValue @($script:root, $script:other)
+		$discovery = Get-PackageDiscoveryCandidates $script:data -AllowSharedGroups
+		$discovery.ServicePrincipalIds | Should -HaveCount 0
+		$discovery.Candidates | Should -HaveCount 2
+		foreach ($candidate in $discovery.Candidates) { $candidate.GroupIds | Should -Contain $script:child }
+		(Test-DiscoveryPackageCandidate -Discovery $discovery -RootGroupId $script:root -GroupIds @($script:root) -ServicePrincipalId ([guid]::Empty) -RootOnly).Status | Should -Be 'Ready'
+		$script:data.RootGroupIds = @($script:root, $script:root)
+		{ Get-PackageDiscoveryCandidates $script:data } | Should -Throw '*invalid root group*'
+		$script:data.RootGroupIds = @('not-a-guid')
+		{ Get-PackageDiscoveryCandidates $script:data } | Should -Throw '*invalid root group*'
+	}
+
 	It 'validates a root-only package resource against its discovered root' {
 		$discovery = Get-PackageDiscoveryCandidates $script:data
 		(Test-DiscoveryPackageCandidate -Discovery $discovery -RootGroupId $script:root `
@@ -133,6 +149,29 @@ $json
 		@($output | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })[0].Message | Should -Be 'Discovery warning'
 		$discovery = @($output | Where-Object { $_ -isnot [System.Management.Automation.WarningRecord] })[0]
 		$discovery.Candidates[0].GroupIds | Should -Contain $script:child
+		@(Get-ChildItem -LiteralPath $TestDrive -Filter '.package-discovery-*' -Force) | Should -HaveCount 0
+	}
+
+	It 'refreshes group roots with WhatIf and removes its temporary files' {
+		$fixture = Join-Path $TestDrive "groups-$([guid]::NewGuid()).ps1"
+		$script:data.SchemaVersion = 3
+		$script:data.PSObject.Properties.Remove('ServicePrincipalId')
+		$script:data.PSObject.Properties.Remove('Applications')
+		$script:data | Add-Member -NotePropertyName RootGroupIds -NotePropertyValue @($script:root)
+		$json = $script:data | ConvertTo-Json -Depth 10 -Compress
+		@"
+[CmdletBinding(SupportsShouldProcess)]
+param([string]`$CsvPath, [string]`$ReviewerType, [string]`$DiscoveryOutputPath, [switch]`$QuietDiscovery)
+if (-not `$WhatIfPreference -or -not `$QuietDiscovery) { throw 'Read-only discovery was not requested.' }
+if ((Import-Csv -LiteralPath `$CsvPath).GroupId -ne '$script:root') { throw 'Incorrect group roots.' }
+@'
+$json
+'@ | Set-Content -LiteralPath `$DiscoveryOutputPath -WhatIf:`$false
+"@ | Set-Content -LiteralPath $fixture
+		$discovery = Get-CurrentGroupPackageDiscovery -RootGroupIds @($script:root) -ReviewScriptPath $fixture -TemporaryParent $TestDrive
+		$discovery.Candidates[0].GroupIds | Should -Contain $script:child
+		@(Get-ChildItem -LiteralPath $TestDrive -Filter '.package-discovery-*' -Force) | Should -HaveCount 0
+		{ Get-CurrentGroupPackageDiscovery -RootGroupIds @($script:other) -ReviewScriptPath $fixture -TemporaryParent $TestDrive } | Should -Throw
 		@(Get-ChildItem -LiteralPath $TestDrive -Filter '.package-discovery-*' -Force) | Should -HaveCount 0
 	}
 }

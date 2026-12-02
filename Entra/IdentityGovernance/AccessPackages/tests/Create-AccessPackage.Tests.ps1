@@ -158,6 +158,34 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot $snapshot) -Destination $Discove
 		Close-ExcelPackage -ExcelPackage $excel
 		$path
 	}
+
+	function New-GroupRootDiscoveryWorkbook {
+		param([switch]$OnePackagePerGroup)
+		$path = New-DiscoveryWorkbookFixture -Shared
+		$reviews = Join-Path (Split-Path (Split-Path $path -Parent) -Parent) 'AccessReviews'
+		$snapshot = Join-Path $reviews 'snapshot.json'
+		$data = Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json
+		$groupData = @{ SchemaVersion = 3; RootGroupIds = @($script:groupId); Groups = @($data.Groups) }
+		$groupData | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $snapshot
+		@'
+[CmdletBinding(SupportsShouldProcess)]
+param([string]$CsvPath, [string]$ReviewerType, [string]$DiscoveryOutputPath, [switch]$QuietDiscovery)
+if (-not $WhatIfPreference -or -not $QuietDiscovery) { throw 'Read-only discovery required.' }
+if ((Import-Csv -LiteralPath $CsvPath).GroupId -ne '11111111-1111-1111-1111-111111111111') { throw 'Unexpected root.' }
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'snapshot.json') -Destination $DiscoveryOutputPath -WhatIf:$false
+'@ | Set-Content -LiteralPath (Join-Path $reviews 'Create-AccessReview.ps1')
+		$script:csvPath = Join-Path $TestDrive "group-discovery-$([guid]::NewGuid()).xlsx"
+		& (Join-Path $PSScriptRoot '../Export-DiscoveryAccessPackages.ps1') `
+			-DiscoveryPath $snapshot -WorkbookPath $script:csvPath -OnePackagePerGroup:$OnePackagePerGroup
+		$excel = Open-ExcelPackage -Path $script:csvPath
+		$sheet = $excel.Workbook.Worksheets['Packages']
+		for ($i = 2; $i -le $sheet.Dimension.End.Row; $i++) {
+			$sheet.Cells[$i, 7].Value = "Group package $i"
+			$sheet.Cells[$i, 8].Value = '<Employee Manager>'
+		}
+		Close-ExcelPackage -ExcelPackage $excel
+		$path
+	}
 }
 
 Describe 'Create-AccessPackage' {
@@ -734,6 +762,68 @@ Finance reporting - Edit reports,Edit financial reports.,$script:groupId,$script
 	}
 
 	Context 'Excel workbook' -Skip:(-not (Get-Module -ListAvailable -Name ImportExcel)) {
+		It 'previews a group-root workbook and rejects an added nested resource' {
+			$path = New-GroupRootDiscoveryWorkbook
+			$result = & $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
+				-FallbackApproverIds $script:fallbackId -WhatIf -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Would be created'
+			$result.GroupIds | Should -Be @($script:groupId)
+			$excel = Open-ExcelPackage -Path $script:csvPath
+			$excel.Workbook.Worksheets['Packages'].Cells[2, 5].Value = "$script:groupId;55555555-5555-5555-5555-555555555555"
+			Close-ExcelPackage -ExcelPackage $excel
+			$result = & $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
+				-FallbackApproverIds $script:fallbackId -WhatIf -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Manual review'
+			$result.Reason | Should -Match 'only its original discovered root group'
+			$script:graphFixture.Writes | Should -HaveCount 0
+		}
+
+		It 'creates only the root resource and backfills only its direct members' {
+			$path = New-GroupRootDiscoveryWorkbook
+			$excel = Open-ExcelPackage -Path $script:csvPath
+			$excel.Workbook.Worksheets['Packages'].Cells[2, 7].Value = 'Finance reporting - Read reports'
+			Close-ExcelPackage -ExcelPackage $excel
+			$script:graphFixture.DirectMembers[$script:groupId] = @(
+				[pscustomobject]@{ Id = $script:ownerId; UserType = 'Member' }
+			)
+			$result = & $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
+				-FallbackApproverIds $script:fallbackId -Confirm:$false -WarningAction SilentlyContinue
+			$result.Status | Should -Be 'Created'
+			$result.AssignmentBackfill | Should -Be 'Processed'
+			$result.AssignmentsSubmitted | Should -Be 1
+			(Get-PostedBody '/assignmentRequests').assignment.targetId | Should -Be $script:ownerId
+			$bindings = @($script:graphFixture.Writes | Where-Object Uri -Like '*/new-package-id/resourceRoleScopes')
+			$bindings | Should -HaveCount 1
+			$bindings[0].Body.scope.originId | Should -Be $script:groupId
+			Should -Invoke Get-MgGroupMemberAsUser -Exactly -Times 0 -ParameterFilter { $GroupId -eq '55555555-5555-5555-5555-555555555555' }
+		}
+
+		It 'rejects invalid group-only workbook metadata before Graph writes' {
+			$path = New-GroupRootDiscoveryWorkbook
+			$excel = Open-ExcelPackage -Path $script:csvPath
+			$excel.Workbook.Worksheets['Discovery metadata'].Cells[2, 2].Value = 'not-a-guid'
+			Close-ExcelPackage -ExcelPackage $excel
+			{ & $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName -WhatIf } |
+				Should -Throw '*invalid Root group ID*'
+			$script:graphFixture.Writes | Should -HaveCount 0
+		}
+
+		It 'blocks a group-only nested candidate removed from refreshed discovery' {
+			$path = New-GroupRootDiscoveryWorkbook -OnePackagePerGroup
+			$reviews = Join-Path (Split-Path (Split-Path $path -Parent) -Parent) 'AccessReviews'
+			$preview = @(& $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
+				-FallbackApproverIds $script:fallbackId -WhatIf -WarningAction SilentlyContinue)
+			$preview.Status | Should -Be @('Would be created', 'Would be created')
+			$data = Get-Content -LiteralPath (Join-Path $reviews 'snapshot.json') -Raw | ConvertFrom-Json
+			$data.Groups[0].ChildIds = @()
+			$data | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $reviews 'snapshot.json')
+			$preview = @(& $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
+				-FallbackApproverIds $script:fallbackId -WhatIf -WarningAction SilentlyContinue)
+			$nested = @($preview | Where-Object GroupId -eq '55555555-5555-5555-5555-555555555555')[0]
+			$nested.Status | Should -Be 'Manual review'
+			$script:graphFixture.Writes | Should -HaveCount 0
+		}
+
 		It 'rechecks discovery and previews a safe discovery workbook without Graph writes' {
 			$path = New-DiscoveryWorkbookFixture
 			$result = & $path -InputPath $script:csvPath -CatalogName $script:graphFixture.CatalogName `
@@ -893,7 +983,7 @@ Finance reporting - Edit reports,Edit financial reports.,$script:groupId,$script
 				-FallbackApproverIds $script:fallbackId -WhatIf -WarningAction SilentlyContinue)
 			$nested = @($preview | Where-Object GroupId -eq '55555555-5555-5555-5555-555555555555')[0]
 			$nested.Status | Should -Be 'Manual review'
-			$nested.Reason | Should -Match 'no longer in the application discovery'
+			$nested.Reason | Should -Match 'no longer in the source discovery'
 			$script:graphFixture.Writes | Should -HaveCount 0
 		}
 
