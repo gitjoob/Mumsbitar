@@ -1,5 +1,50 @@
 # Access package creation
 
+## Two-stage access reviews
+
+[Create-AccessPackageReview.ps1](./Create-AccessPackageReview.ps1) creates a
+separate access review for each selected assignment policy: first the assignee
+reviews their own access, then their manager reviews it. All decisions advance;
+a later decision can override an earlier one. This is a Graph access review
+definition, not the policy's built-in lifecycle `reviewSettings`. It does not
+change the policy, assignments or package resources.
+
+Connect with `AccessReview.ReadWrite.All` and `EntitlementManagement.Read.All`
+(or `EntitlementManagement.ReadWrite.All`), an appropriate Entra role, and
+Entra ID Governance or Entra Suite licensing. For example:
+
+```powershell
+Connect-MgGraph -Scopes 'AccessReview.ReadWrite.All','EntitlementManagement.Read.All'
+
+# Preview all policies in a catalog:
+.\Create-AccessPackageReview.ps1 -CatalogId '<catalog object ID>' -WhatIf
+
+# Preview a single policy in a package:
+.\Create-AccessPackageReview.ps1 -CatalogId '<catalog object ID>' `
+    -AccessPackageId '<package object ID>' -PolicyId '<policy object ID>' `
+    -FallbackReviewerUserId '<fallback user object ID>' -Frequency Quarterly -WhatIf
+```
+
+Omit `-PolicyId` to select all policies in the selected package, or omit both
+`-AccessPackageId` and `-PolicyId` to select all policies in the catalog.
+Remove `-WhatIf` after inspecting the preview. The script skips policies with
+built-in reviews or matching existing review definitions; it does not detect
+every broader catalog or multi-resource review, so check for overlaps manually.
+Do not run concurrent creations for the same policies. If a Graph request or
+read-back fails, inspect Entra before retrying; earlier creations remain.
+
+Defaults are a one-time review starting tomorrow, seven days per stage, and
+emails and reminders enabled. Use `-StartDate`, `-SelfReviewDurationInDays`,
+`-ManagerReviewDurationInDays`, `-Frequency` (`OneTime`, `Monthly`, `Quarterly`,
+`SemiAnnual`, or `Annual`) and `-DisableNotifications` to change those choices.
+Recurring reviews continue until stopped. Decisions are **not automatically
+applied** and there is no default decision for non-response; administrators
+must apply results manually. Applying a denial can remove the access package
+assignment and its resource access. Add one or more `-FallbackReviewerUserId`
+object IDs so assignments without a manager still have a reviewer. Without
+fallback reviewers, those assignments may not be reviewed in the second stage.
+Service-principal-only and agent-identity-only policies are skipped.
+
 [Create-AccessPackage.ps1](./Create-AccessPackage.ps1) creates one group-based
 access package and request policy per CSV or Excel row, or a single package
 for one group or enterprise application. It reuses the mandatory
