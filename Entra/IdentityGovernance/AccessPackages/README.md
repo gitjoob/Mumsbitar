@@ -7,7 +7,8 @@ separate access review for each selected assignment policy: first the assignee
 reviews their own access, then their manager reviews it. All decisions advance;
 a later decision can override an earlier one. This is a Graph access review
 definition, not the policy's built-in lifecycle `reviewSettings`. It does not
-change the policy, assignments or package resources.
+directly change the policy, assignments or package resources. Review results
+can later remove assignments and the resource access they grant.
 
 Connect with `AccessReview.ReadWrite.All` and `EntitlementManagement.Read.All`
 (or `EntitlementManagement.ReadWrite.All`), an appropriate Entra role, and
@@ -30,6 +31,7 @@ Omit `-PolicyId` to select all policies in the selected package, or omit both
 Remove `-WhatIf` after inspecting the preview. The script skips policies with
 built-in reviews or matching existing review definitions; it does not detect
 every broader catalog or multi-resource review, so check for overlaps manually.
+Live creation prompts for confirmation for each policy.
 Do not run concurrent creations for the same policies. If a Graph request or
 read-back fails, inspect Entra before retrying; earlier creations remain.
 
@@ -37,10 +39,32 @@ Defaults are a one-time review starting tomorrow, seven days per stage, and
 emails and reminders enabled. Use `-StartDate`, `-SelfReviewDurationInDays`,
 `-ManagerReviewDurationInDays`, `-Frequency` (`OneTime`, `Monthly`, `Quarterly`,
 `SemiAnnual`, or `Annual`) and `-DisableNotifications` to change those choices.
-Recurring reviews continue until stopped. Decisions are **not automatically
-applied** and there is no default decision for non-response; administrators
-must apply results manually. Applying a denial can remove the access package
-assignment and its resource access. Add one or more `-FallbackReviewerUserId`
+Recurring reviews continue until stopped.
+
+**By default, decisions are applied automatically and unanswered access is
+denied.** This can remove access package assignments and their resource access,
+including for every unanswered user in a large review. Inspect `-WhatIf`
+output and review the scope before running. Select the non-response action with
+`-NoResponseAction NoChange`, `RemoveAccess` (default), or
+`TakeRecommendations`. The last option enables recommendations for both stages
+and uses Graph's recommendation as the default decision. `NoChange` only
+controls unanswered decisions; explicit denials can still be applied.
+Use `-DoNotAutoApply` to require manual application of all decisions.
+Existing reviews are skipped and retain their settings.
+
+To customize the text in reviewer emails, use for example:
+
+```powershell
+.\Create-AccessPackageReview.ps1 -CatalogId '<catalog object ID>' `
+    -ReviewDescription 'Please confirm your access is still needed.' `
+    -ReviewerMessage 'For questions, contact the service desk.' -WhatIf
+```
+
+The two values are combined into one reviewer-facing description, with a
+maximum of 256 characters. The same text is used for every selected policy.
+`-DisableNotifications` prevents notification and reminder emails from being sent.
+
+Add one or more `-FallbackReviewerUserId`
 object IDs so assignments without a manager still have a reviewer. Without
 fallback reviewers, those assignments may not be reviewed in the second stage.
 Service-principal-only and agent-identity-only policies are skipped.

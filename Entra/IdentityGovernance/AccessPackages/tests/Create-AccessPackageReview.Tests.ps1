@@ -41,14 +41,14 @@ Describe 'Creating access package reviews' {
 			if ($Uri -match '/accessReviews/definitions\?') { return @{ value = $fixture.Definitions } }
 			if ($Uri -match '/accessReviews/definitions/review-1$') {
 				$result = $fixture.Writes[0] | ConvertTo-Json -Depth 30 | ConvertFrom-Json -AsHashtable
-				if ($fixture.BadVerification) { $result.settings.autoApplyDecisionsEnabled = $true }
+				if ($fixture.BadVerification) { $result.settings.autoApplyDecisionsEnabled = -not $result.settings.autoApplyDecisionsEnabled }
 				return $result
 			}
 			throw "Unexpected URI: $Uri"
 		}.GetNewClosure())
 	}
 
-	It 'creates a policy-scoped self then manager review with safe settings' {
+	It 'creates a policy-scoped self then manager review with default removal' {
 		$result = & $script:path -CatalogId $script:catalogId -AccessPackageId $script:packageId `
 			-FallbackReviewerUserId $script:fallbackId -Frequency Quarterly -StartDate (Get-Date).Date.AddDays(1) -Confirm:$false 3>$null
 		$result.Status | Should -Be 'Created'
@@ -61,16 +61,55 @@ Describe 'Creating access package reviews' {
 		$body.stageSettings[1].reviewers[0].query | Should -Be './manager'
 		$body.stageSettings[1].reviewers[0].queryRoot | Should -Be 'decisions'
 		$body.stageSettings[1].fallbackReviewers[0].query | Should -Be "/users/$script:fallbackId"
-		$body.settings.autoApplyDecisionsEnabled | Should -BeFalse
-		$body.settings.defaultDecisionEnabled | Should -BeFalse
+		$body.settings.autoApplyDecisionsEnabled | Should -BeTrue
+		$body.settings.defaultDecisionEnabled | Should -BeTrue
+		$body.settings.defaultDecision | Should -Be 'Deny'
 		$body.settings.mailNotificationsEnabled | Should -BeTrue
 		$body.settings.recurrence.pattern.interval | Should -Be 3
+	}
+
+	It 'configures each non-response choice and stage recommendations' -TestCases @(
+		@{ Action = 'NoChange'; Enabled = $false; Decision = 'None'; Recommendations = $false }
+		@{ Action = 'RemoveAccess'; Enabled = $true; Decision = 'Deny'; Recommendations = $false }
+		@{ Action = 'TakeRecommendations'; Enabled = $true; Decision = 'Recommendation'; Recommendations = $true }
+	) {
+		param($Action, $Enabled, $Decision, $Recommendations)
+		$result = & $script:path -CatalogId $script:catalogId -NoResponseAction $Action -DoNotAutoApply -DisableNotifications -Confirm:$false 3>$null
+		$result.Status | Should -Be 'Created'
+		$body = $script:fixture.Writes[0]
+		$body.settings.defaultDecisionEnabled | Should -Be $Enabled
+		$body.settings.defaultDecision | Should -Be $Decision
+		$body.settings.autoApplyDecisionsEnabled | Should -BeFalse
+		$body.settings.mailNotificationsEnabled | Should -BeFalse
+		$body.stageSettings[0].recommendationsEnabled | Should -Be $Recommendations
+		$body.stageSettings[1].recommendationsEnabled | Should -Be $Recommendations
+	}
+
+	It 'includes the friendly description and extra message in the review and preview' {
+		$preview = & $script:path -CatalogId $script:catalogId -ReviewDescription ' Confirm access. ' `
+			-ReviewerMessage ' Contact the help desk. ' -WhatIf 3>$null 6>$null
+		$preview.ReviewerDescription | Should -Be 'Confirm access. Contact the help desk.'
+		$result = & $script:path -CatalogId $script:catalogId -ReviewDescription ' Confirm access. ' `
+			-ReviewerMessage ' Contact the help desk. ' -Confirm:$false 3>$null
+		$result.Status | Should -Be 'Created'
+		$script:fixture.Writes[0].descriptionForReviewers | Should -Be 'Confirm access. Contact the help desk.'
+	}
+
+	It 'enforces the combined 256-character email limit before writing' {
+		$description = 'a' * 255
+		{ & $script:path -CatalogId $script:catalogId -ReviewDescription $description -ReviewerMessage 'b' -Confirm:$false } |
+			Should -Throw '*at most 256*'
+		$script:fixture.Writes | Should -HaveCount 0
+		$preview = & $script:path -CatalogId $script:catalogId -ReviewDescription ('a' * 254) -ReviewerMessage 'b' -WhatIf 3>$null 6>$null
+		$preview.ReviewerDescription.Length | Should -Be 256
 	}
 
 	It 'previews every policy in the selected catalog without writing' {
 		$script:fixture.Package.assignmentPolicies += @{ id = $script:otherPolicyId; displayName = 'Other'; reviewSettings = $null; allowedTargetScope = 'allMemberUsers' }
 		$result = @(& $script:path -CatalogId $script:catalogId -WhatIf 3>$null 6>$null)
 		$result.Status | Should -Be @('Preview', 'Preview')
+		$result[0].NoResponseAction | Should -Be 'RemoveAccess'
+		$result[0].AutoApply | Should -BeTrue
 		$script:fixture.Writes | Should -HaveCount 0
 	}
 

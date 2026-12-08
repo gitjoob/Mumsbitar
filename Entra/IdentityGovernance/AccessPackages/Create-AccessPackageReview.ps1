@@ -6,14 +6,19 @@ Creates one separate access review per policy in a catalog, or in one selected
 package. Stage one is self-review; stage two is the assignee's manager. All
 decisions move to the next stage. Later decisions can override earlier ones.
 
-Existing policies and assignments are not modified. Policies with built-in
+This script does not directly modify policies or assignments. Policies with built-in
 reviews, or with an existing matching review definition, are skipped. This
 check does not detect every possible broader multi-resource review. Do not run
 concurrent creation for the same policies. Graph errors or unverified creation
 stop the script; inspect Entra before retrying.
 
-Review decisions are not applied automatically and unanswered reviews do not
-receive a default decision. Emails and reminders are enabled by default.
+By default, decisions are automatically applied and unanswered access is denied.
+This can remove package assignments and their resource access. Use
+NoResponseAction to select NoChange, RemoveAccess or TakeRecommendations.
+Use DoNotAutoApply to require an administrator to apply results manually.
+Emails and reminders are enabled by default.
+ReviewDescription and ReviewerMessage are combined as the reviewer-facing
+description included in email notifications, up to 256 characters.
 No fallback is configured unless FallbackReviewerUserId is supplied; users
 without a manager can therefore lack a stage-two reviewer.
 
@@ -26,7 +31,7 @@ Use -WhatIf to preview before creating reviews. See README.md for details.
 .EXAMPLE
 .\Create-AccessPackageReview.ps1 -CatalogId '<catalog ID>' -AccessPackageId '<package ID>' -PolicyId '<policy ID>' -FallbackReviewerUserId '<user ID>' -Frequency Quarterly -WhatIf
 #>
-[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+[CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'High')]
 param(
 	[Parameter(Mandatory)][guid]$CatalogId,
 	[guid]$AccessPackageId,
@@ -37,6 +42,11 @@ param(
 	[datetime]$StartDate = (Get-Date).Date.AddDays(1),
 	[ValidateRange(1, 365)][int]$SelfReviewDurationInDays = 7,
 	[ValidateRange(1, 365)][int]$ManagerReviewDurationInDays = 7,
+	[ValidateSet('NoChange', 'RemoveAccess', 'TakeRecommendations')]
+	[string]$NoResponseAction = 'RemoveAccess',
+	[string]$ReviewDescription = 'Review whether continued access to this access package is needed.',
+	[string]$ReviewerMessage = '',
+	[switch]$DoNotAutoApply,
 	[switch]$DisableNotifications
 )
 
@@ -49,6 +59,12 @@ if ($PSBoundParameters.ContainsKey('PolicyId') -and -not $PSBoundParameters.Cont
 	throw 'PolicyId requires AccessPackageId.'
 }
 if ($StartDate.Date -lt (Get-Date).Date) { throw 'StartDate must not be in the past.' }
+$reviewerDescription = $ReviewDescription.Trim()
+if (-not $reviewerDescription) { throw 'ReviewDescription must not be empty.' }
+if ($ReviewerMessage.Trim()) { $reviewerDescription += " $($ReviewerMessage.Trim())" }
+if ($reviewerDescription.Length -gt 256) {
+	throw "The combined review description and reviewer message are $($reviewerDescription.Length) characters; reviewer emails support at most 256."
+}
 $duration = $SelfReviewDurationInDays + $ManagerReviewDurationInDays
 $interval = switch ($Frequency) { Monthly { 1 } Quarterly { 3 } SemiAnnual { 6 } Annual { 12 } }
 if ($interval -and $duration -gt ($StartDate.Date.AddMonths($interval) - $StartDate.Date).Days) {
@@ -116,7 +132,20 @@ $fallback = @($FallbackReviewerUserId | Select-Object -Unique | ForEach-Object {
 if (-not $fallback.Count) {
 	Write-Warning 'No manager fallback reviewers were supplied. Assignees without a manager may have no stage-two reviewer.'
 }
-Write-Warning 'Review decisions are not applied automatically. Check for broader catalog or multi-resource reviews before creating overlapping reviews.'
+if ($DoNotAutoApply) {
+	Write-Warning 'Review decisions require manual application.'
+}
+else {
+	Write-Warning "Review decisions will be applied automatically. Non-response action: $NoResponseAction. Denials can remove package assignments and resource access."
+}
+Write-Warning 'Check for broader catalog or multi-resource reviews before creating overlapping reviews.'
+$defaultDecision = switch ($NoResponseAction) {
+	NoChange { 'None' }
+	RemoveAccess { 'Deny' }
+	TakeRecommendations { 'Recommendation' }
+}
+$defaultDecisionEnabled = $NoResponseAction -ne 'NoChange'
+$recommendationsEnabled = $NoResponseAction -eq 'TakeRecommendations'
 
 $targets = @(
 	foreach ($package in $packages) {
@@ -177,28 +206,30 @@ foreach ($target in $targets) {
 	$body = @{
 		displayName = "Access review - $($package.displayName) - $($policy.displayName)"
 		descriptionForAdmins = "Two-stage review of access package assignments for policy $($policy.id)."
-		descriptionForReviewers = 'Review whether continued access to this access package is needed.'
+		descriptionForReviewers = $reviewerDescription
 		scope = @{ '@odata.type' = '#microsoft.graph.accessReviewQueryScope'; query = $query; queryType = 'MicrosoftGraph' }
 		stageSettings = @(
-			@{ stageId = '1'; durationInDays = $SelfReviewDurationInDays; recommendationsEnabled = $false; reviewers = @() }
-			@{ stageId = '2'; dependsOn = @('1'); durationInDays = $ManagerReviewDurationInDays; recommendationsEnabled = $false
+			@{ stageId = '1'; durationInDays = $SelfReviewDurationInDays; recommendationsEnabled = $recommendationsEnabled; reviewers = @() }
+			@{ stageId = '2'; dependsOn = @('1'); durationInDays = $ManagerReviewDurationInDays; recommendationsEnabled = $recommendationsEnabled
 				reviewers = @(@{ query = './manager'; queryType = 'MicrosoftGraph'; queryRoot = 'decisions' }); fallbackReviewers = $fallback }
 		)
 		settings = @{
-			autoApplyDecisionsEnabled = $false; defaultDecisionEnabled = $false; defaultDecision = 'None'
+			autoApplyDecisionsEnabled = -not $DoNotAutoApply; defaultDecisionEnabled = $defaultDecisionEnabled
+			defaultDecision = $defaultDecision; recommendationsEnabled = $recommendationsEnabled
 			mailNotificationsEnabled = -not $DisableNotifications; reminderNotificationsEnabled = -not $DisableNotifications
 			justificationRequiredOnApproval = $false; instanceDurationInDays = $duration; recurrence = $recurrence
 		}
 	}
 	$label = "$($package.displayName) / $($policy.displayName) ($($policy.id))"
-	if (-not $PSCmdlet.ShouldProcess($label, 'Create two-stage access review')) {
+	if (-not $PSCmdlet.ShouldProcess($label, "Create two-stage access review (non-response: $NoResponseAction; auto-apply: $(-not $DoNotAutoApply))")) {
 		$status = if ($WhatIfPreference) { 'Preview' } else { 'Declined' }
 		[pscustomobject]@{
 			CatalogId = "$CatalogId"; PackageName = $package.displayName; PackageId = $package.id
 			PolicyName = $policy.displayName; PolicyId = $policy.id; Status = $status; ReviewId = $null
 			StartDate = $start; Frequency = $Frequency; SelfReviewDays = $SelfReviewDurationInDays
 			ManagerReviewDays = $ManagerReviewDurationInDays; FallbackReviewerIds = @($FallbackReviewerUserId)
-			NotificationsEnabled = -not $DisableNotifications; AutoApply = $false
+			ReviewerDescription = $reviewerDescription; NotificationsEnabled = -not $DisableNotifications
+			NoResponseAction = $NoResponseAction; AutoApply = -not $DoNotAutoApply
 		}
 		continue
 	}
@@ -210,16 +241,19 @@ foreach ($target in $targets) {
 		$verifiedQueries = @([string]$verified.scope.query, [string]$verified.instanceEnumerationScope.query) -join ' '
 		$expectedFallback = @($fallback | ForEach-Object { $_.query } | Sort-Object)
 		$actualFallback = @($stages[1].fallbackReviewers | ForEach-Object { $_.query } | Sort-Object)
-		if ($verified.id -ne $created.id -or $verifiedQueries.IndexOf([string]$package.id, [StringComparison]::OrdinalIgnoreCase) -lt 0 -or
+		if ($verified.id -ne $created.id -or $verified.descriptionForReviewers -cne $reviewerDescription -or
+			$verifiedQueries.IndexOf([string]$package.id, [StringComparison]::OrdinalIgnoreCase) -lt 0 -or
 			$verifiedQueries.IndexOf([string]$policy.id, [StringComparison]::OrdinalIgnoreCase) -lt 0 -or
 			$stages.Count -ne 2 -or $stages[0].stageId -ne '1' -or @($stages[0].reviewers).Count -ne 0 -or
-			$stages[0].durationInDays -ne $SelfReviewDurationInDays -or $stages[0].recommendationsEnabled -ne $false -or
+			$stages[0].durationInDays -ne $SelfReviewDurationInDays -or $stages[0].recommendationsEnabled -ne $recommendationsEnabled -or
 			$stages[1].stageId -ne '2' -or $stages[1].durationInDays -ne $ManagerReviewDurationInDays -or
-			$stages[1].recommendationsEnabled -ne $false -or @($stages[1].dependsOn) -notcontains '1' -or
+			$stages[1].recommendationsEnabled -ne $recommendationsEnabled -or @($stages[1].dependsOn) -notcontains '1' -or
 			@($stages[1].reviewers).Count -ne 1 -or $stages[1].reviewers[0].query -ne './manager' -or
 			$stages[1].reviewers[0].queryRoot -ne 'decisions' -or
 			($actualFallback -join '|') -ne ($expectedFallback -join '|') -or
-			$verified.settings.autoApplyDecisionsEnabled -ne $false -or $verified.settings.defaultDecisionEnabled -ne $false -or
+			$verified.settings.autoApplyDecisionsEnabled -ne (-not $DoNotAutoApply) -or
+			$verified.settings.defaultDecisionEnabled -ne $defaultDecisionEnabled -or
+			$verified.settings.defaultDecision -ne $defaultDecision -or
 			$verified.settings.mailNotificationsEnabled -ne (-not $DisableNotifications) -or
 			$verified.settings.reminderNotificationsEnabled -ne (-not $DisableNotifications) -or
 			$verified.settings.recurrence.range.startDate -ne $start -or
