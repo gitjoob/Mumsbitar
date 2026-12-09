@@ -17,8 +17,12 @@ Connect-MgGraph -Scopes 'EntitlementManagement.Read.All', 'AccessReview.Read.All
 $report = .\Get-IdentityGovernanceCompliance.ps1 -P2LicenseCount 50000 -GovernanceLicenseCount 10
 $report.Inventory | Format-List
 $report.CapacityChecks | Format-Table -AutoSize
+$report.ReviewAssessments | Format-Table ObjectName, ReviewStatus, StageCount, Classification, DetectedFeatures -AutoSize
+$report.Findings | Where-Object ObjectType -in 'Review', 'CatalogReview' | Format-List Feature, Status, ObjectName, Evidence, NextStep
+$report.ReviewCapacityChecks | Format-Table ObjectName, DistinctMemberUsers, GovernanceSeats, Status -AutoSize
+$report.ReviewCapacitySummary
+$report.CombinedGovernanceCapacity
 $report.Findings | Sort-Object Status, Feature | Format-Table Feature, Status, ObjectName, ObjectId -AutoSize
-$report.Findings | Where-Object Status -ne 'NeedsAssessment' | Format-List
 $report.Limitations
 ```
 
@@ -41,12 +45,21 @@ The output file must not already exist. The report includes tenant, policy and r
 | Inventory | Selected settings flagged |
 | --- | --- |
 | Access package assignment policies | Baseline package policies; automatic assignment; requests on behalf; custom extension stages; enabled built-in lifecycle reviews |
-| Standard access-review definitions | Inactive-only scope; enabled user-to-group affiliation recommendations; package-assignment reviews and other reviews |
+| Standard access-review definitions | Inactive-only scope; enabled user-to-group affiliation recommendations; package-assignment review licensing uncertainty; unrecognized scope or recommendation types |
 | Unified access-review definitions | User-centric catalog-scope reviews, which are distinct from individual package reviews across a catalog |
 | Lifecycle Workflows | Configured workflows, including disabled ones; only with `-IncludeLifecycleWorkflows` |
 | Delivered package assignments and directory users | Distinct member and guest assignees; distinct members delivered under automatic-assignment policies |
 
-Review stages override top-level recommendation settings. Ordinary last-sign-in recommendations are **not** classified as the Governance-only affiliation recommendation. Definitions are reported regardless of status; configuration alone does not demonstrate use. The script does not evaluate every advanced option, access-review scope shape, licensing feature or workload.
+Ordinary reviews are not added to `Findings` merely because they exist, except when both supplied seat counts are zero. `ReviewAssessments` lists each review and its classification:
+
+- `GovernanceFeatureDetected`: one of the checked Governance-only settings or a catalog review was found. See `Findings` for the exact setting, evidence and next step. With nonzero Governance seats, `GovernanceSeatsNeedVerification` means coverage still needs to be established, not that enough licenses exist.
+- `PackageReviewLicenseUnclear`: the review targets access-package assignments, but Microsoft documentation is unclear about P2 coverage for this exact scenario. This is separate from known Governance-only settings found on that review.
+- `UnknownConfiguration`: a scope or recommendation type wasn't recognized, or the effective recommendation setting was missing. Inspect the finding; it isn't a confirmed Governance-only feature.
+- `NoCheckedGovernanceFeatureDetected`: none of the settings checked above was found. **This is not a P2 compliance determination.**
+
+Review stages override top-level recommendation settings. Ordinary last-sign-in recommendations are **not** classified as the Governance-only affiliation recommendation, and multiple stages alone are not classified as Governance-only. Definitions are reported regardless of status; configuration alone does not demonstrate use. PIM for Groups access reviews require Governance or Suite, but this script **does not independently detect them**. Custom data provided resources are also not independently detected; catalog reviews using them are flagged as catalog reviews. The script does not evaluate every advanced option, access-review scope shape, licensing feature or workload.
+
+For reviews where a checked Governance-only feature was detected, `ReviewCapacityChecks` counts distinct member and guest principals from decision items in **InProgress** instances. It reports unresolved items separately, excludes non-user service principals, and compares distinct members to supplied Governance seats. Instances not yet started or already completed are not counted. `NoInProgressInstances` does not mean the feature is unused or will need no licenses. `ReviewCapacitySummary` deduplicates members across those reviews; `CombinedGovernanceCapacity` also deduplicates them against delivered automatic-policy member assignees. These are limited snapshots, not total license demand: users in future or completed reviews, reviewers, administrators, users not yet represented in decisions, other Governance features and historical use are excluded. Multi-stage reviews may not yet have reached the stage using a detected feature. Reviews and assignments can change during the scan. Reading decision items requires access to the relevant reviews and can take time for large tenants; a failed Graph request stops the report.
 
 `PotentialCapacityGap` means the observed distinct member count exceeds the stated capacity, even before accounting for omitted users. For all package assignees the comparison uses the optimistic sum of P2 and Governance seats; for automatic-policy assignees it uses Governance seats. `NotProven` means only that this limited comparison did not find an excess; it is **not** a pass. Counts include delivered assignments only, not pending or partially delivered assignments. They exclude users with unknown type or unresolved targets, reviewers, requestors, administrators, eligible users, historical use and other workloads. Unresolved policies can understate the automatic-policy count. Unknown counts are reported; investigate them.
 
@@ -61,3 +74,5 @@ Microsoft's licensing table lists access reviews for some P2 scenarios, while th
 - [Guest licensing](https://learn.microsoft.com/en-us/entra/id-governance/microsoft-entra-id-governance-licensing-for-guest-users)
 - [On-behalf requests](https://learn.microsoft.com/en-us/entra/id-governance/entitlement-management-request-behalf)
 - [Unified catalog review definitions](https://learn.microsoft.com/en-us/graph/api/unifiedroot-list-definitions?view=graph-rest-1.0)
+- [Access-review recommendations](https://learn.microsoft.com/en-us/entra/id-governance/review-recommendations-access-reviews)
+- [PIM for Groups access reviews](https://learn.microsoft.com/en-us/entra/id-governance/create-access-review-pim-for-groups)

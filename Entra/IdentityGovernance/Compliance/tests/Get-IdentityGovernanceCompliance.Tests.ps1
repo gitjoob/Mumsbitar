@@ -13,13 +13,15 @@ Describe 'Identity Governance licensing assessment' {
 				reviewSettings = @{ isEnabled = $true }; customExtensionStageSettings = @(@{ stage = 'assignmentRequestCreated' })
 			}
 			Reviews = @(
-				@{ id = 'package-review'; displayName = 'Package'; scope = @{ query = '/v1.0/identityGovernance/entitlementManagement/assignments' }
+				@{ id = 'package-review'; displayName = 'Package'; scope = @{ '@odata.type' = '#microsoft.graph.accessReviewQueryScope'; query = '/v1.0/identityGovernance/entitlementManagement/assignments' }
 					settings = @{ recommendationsEnabled = $true; recommendationInsightSettings = @(@{ '@odata.type' = '#microsoft.graph.groupPeerOutlierRecommendationInsightSettings' }) }
 					stageSettings = @(@{ recommendationsEnabled = $true; recommendationInsightsSettings = @(@{ '@odata.type' = '#microsoft.graph.userLastSignInRecommendationInsightSetting' }) }) }
-				@{ id = 'peer'; scope = @{ query = '/groups/example/members' }; stageSettings = @()
+				@{ id = 'peer'; scope = @{ '@odata.type' = '#microsoft.graph.accessReviewQueryScope'; query = '/groups/example/members' }; stageSettings = @()
 					settings = @{ recommendationsEnabled = $true; recommendationInsightSettings = @(@{ '@odata.type' = '#microsoft.graph.groupPeerOutlierRecommendationInsightSettings' }) } }
 				@{ id = 'inactive'; scope = @{ '@odata.type' = '#microsoft.graph.accessReviewInactiveUsersQueryScope' }
 					settings = @{ recommendationsEnabled = $false }; stageSettings = @() }
+				@{ id = 'ordinary'; scope = @{ '@odata.type' = '#microsoft.graph.accessReviewQueryScope'; query = '/groups/example/members' }
+					settings = @{ recommendationsEnabled = $true; recommendationInsightSettings = @(@{ '@odata.type' = '#microsoft.graph.userLastSignInRecommendationInsightSetting' }) }; stageSettings = @() }
 			)
 			Assignments = @(
 				@{ state = 'delivered'; target = @{ objectId = 'member-1'; subjectType = 'user' }; assignmentPolicy = @{ id = 'policy-auto' } }
@@ -31,7 +33,7 @@ Describe 'Identity Governance licensing assessment' {
 				@{ state = 'delivered'; target = @{ objectId = 'service'; subjectType = 'servicePrincipal' }; assignmentPolicy = @{ id = 'other' } }
 			)
 			Users = @(@{ id = 'member-1'; userType = 'Member' }, @{ id = 'member-2'; userType = 'Member' }, @{ id = 'guest'; userType = 'Guest' }, @{ id = 'unknown-type'; userType = $null })
-			BadPage = $false; RepeatedPage = $false; ExternalPage = $false; FailWorkflows = $false
+			BadPage = $false; RepeatedPage = $false; ExternalPage = $false; FailWorkflows = $false; LargeDecisions = $null
 		}
 		$fixture = $script:fixture
 		Mock Get-MgContext { @{ TenantId = 'tenant'; Environment = 'Global'; AuthType = 'AppOnly' } }
@@ -48,9 +50,28 @@ Describe 'Identity Governance licensing assessment' {
 			}
 			if ($Uri -match '/accessReviews/unified/definitions\?') { return @{ value = @(@{ id = 'catalog'; displayName = 'Catalog' }) } }
 			if ($Uri -match '/accessReviews/definitions\?') { return @{ value = $fixture.Reviews } }
+			if ($Uri -match '/(?:unified/)?definitions/(peer|inactive|catalog|package-review)/instances\?') {
+				if ($Matches[1] -eq 'inactive') { return @{ value = @(@{ id = 'past'; status = 'Completed' }) } }
+				return @{ value = @(@{ id = 'active'; status = 'InProgress' }, @{ id = 'future'; status = 'NotStarted' }) }
+			}
+			if ($Uri -match '/(?:unified/)?definitions/(peer|catalog|package-review)/instances/active/decisions\?') {
+				if ($Matches[1] -eq 'peer' -and $null -ne $fixture.LargeDecisions) {
+					return @{ value = @($fixture.LargeDecisions[0..1499]); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/peer-decisions-page-2' }
+				}
+				$secondMember = if ($Matches[1] -eq 'catalog') { 'member-2' } else { 'member-1' }
+				return @{ value = @(
+					@{ principal = @{ id = 'member-1'; '@odata.type' = '#microsoft.graph.userIdentity' } }
+					@{ principal = @{ id = $secondMember; '@odata.type' = '#microsoft.graph.userIdentity' } }
+					@{ principal = @{ id = 'guest'; '@odata.type' = '#microsoft.graph.userIdentity' } }
+					@{ principal = @{ id = 'unknown'; '@odata.type' = '#microsoft.graph.userIdentity' } }
+					@{ principal = $null }
+					@{ principal = @{ id = 'service'; '@odata.type' = '#microsoft.graph.servicePrincipalIdentity' } }
+				) }
+			}
+			if ($Uri -match '/peer-decisions-page-2$') { return @{ value = @($fixture.LargeDecisions[1499..3000]) } }
 			if ($Uri -match '/entitlementManagement/assignments\?') { return @{ value = $fixture.Assignments } }
 			if ($Uri -match '/users\?') { return @{ value = @($fixture.Users[0]); '@odata.nextLink' = 'https://graph.microsoft.com/v1.0/users-page-2' } }
-			if ($Uri -match '/users-page-2$') { return @{ value = @($fixture.Users[1], $fixture.Users[2], $fixture.Users[3]) } }
+			if ($Uri -match '/users-page-2$') { return @{ value = @($fixture.Users | Select-Object -Skip 1) } }
 			if ($Uri -match '/lifecycleWorkflows/workflows\?') {
 				if ($fixture.FailWorkflows) { throw 'Workflow permission denied' }
 				return @{ value = @(@{ id = 'workflow'; displayName = 'Joiner'; isEnabled = $true }) }
@@ -72,6 +93,7 @@ Describe 'Identity Governance licensing assessment' {
 		($result.Findings | Where-Object Feature -eq 'Automatic assignment policy').Status | Should -Be 'NoSuppliedGovernanceSeats'
 		($result.Findings | Where-Object Feature -eq 'Access package assignment review').RequiredTier | Should -Be 'UnclearPackageReview'
 		($result.Findings | Where-Object Feature -eq 'Access package assignment review').Status | Should -Be 'NoSuppliedEligibleSeats'
+		($result.Findings | Where-Object { $_.Feature -eq 'Access review without supplied eligible seats' -and $_.ObjectId -eq 'ordinary' }).Status | Should -Be 'NoSuppliedEligibleSeats'
 		@($result.Limitations | Where-Object { $_ -match 'Lifecycle Workflows were not scanned' }) | Should -HaveCount 1
 		@($script:fixture.Calls | Where-Object Method -ne 'GET') | Should -HaveCount 0
 	}
@@ -87,6 +109,22 @@ Describe 'Identity Governance licensing assessment' {
 		$peer = @($result.Findings | Where-Object Feature -eq 'User-to-group affiliation recommendations')
 		$peer | Should -HaveCount 1
 		$peer[0].ObjectId | Should -Be 'peer'
+		$peer[0].Status | Should -Be 'GovernanceSeatsNeedVerification'
+		@($result.Findings | Where-Object ObjectId -eq 'ordinary') | Should -HaveCount 0
+		($result.ReviewAssessments | Where-Object ObjectId -eq 'ordinary').Classification | Should -Be 'NoCheckedGovernanceFeatureDetected'
+		($result.ReviewAssessments | Where-Object ObjectId -eq 'package-review').Classification | Should -Be 'PackageReviewLicenseUnclear'
+		($result.ReviewAssessments | Where-Object ObjectId -eq 'peer').Classification | Should -Be 'GovernanceFeatureDetected'
+		$peerCount = $result.ReviewCapacityChecks | Where-Object ObjectId -eq 'peer'
+		$peerCount.DistinctMemberUsers | Should -Be 1
+		$peerCount.DistinctGuestUsers | Should -Be 1
+		$peerCount.UnresolvedDecisionItems | Should -Be 2
+		$peerCount.Status | Should -Be 'NotProven'
+		($result.ReviewCapacityChecks | Where-Object ObjectId -eq 'inactive').Status | Should -Be 'NoInProgressInstances'
+		($result.ReviewCapacityChecks | Where-Object ObjectId -eq 'catalog').Status | Should -Be 'PotentialCapacityGap'
+		$result.ReviewCapacitySummary.DistinctMemberUsersInProgress | Should -Be 2
+		$result.ReviewCapacitySummary.Status | Should -Be 'PotentialCapacityGap'
+		$result.CombinedGovernanceCapacity.DistinctMemberUsers | Should -Be 2
+		$result.CombinedGovernanceCapacity.Status | Should -Be 'PotentialCapacityGap'
 	}
 
 	It 'finds affiliation recommendations in an enabled stage' {
@@ -104,6 +142,38 @@ Describe 'Identity Governance licensing assessment' {
 		$result = & $script:path -P2LicenseCount 5 -GovernanceLicenseCount 0 3>$null 6>$null
 		@($result.Findings | Where-Object Feature -in 'Automatic assignment policy', 'Requests on behalf',
 			'Access package custom extension', 'User-to-group affiliation recommendations') | Should -HaveCount 0
+	}
+
+	It 'reports unrecognized review scope and insight types without asserting P2 coverage' {
+		$script:fixture.Reviews[3].scope.'@odata.type' = '#microsoft.graph.futureScope'
+		$script:fixture.Reviews[3].settings.recommendationInsightSettings[0].'@odata.type' = '#microsoft.graph.futureInsight'
+		$result = & $script:path -P2LicenseCount 5 -GovernanceLicenseCount 1 3>$null 6>$null
+		($result.ReviewAssessments | Where-Object ObjectId -eq 'ordinary').Classification | Should -Be 'UnknownConfiguration'
+		$finding = $result.Findings | Where-Object ObjectId -eq 'ordinary'
+		$finding.Feature | Should -Be 'Unrecognized access review configuration'
+		$finding.Evidence | Should -Match 'unrecognized recommendation insight type'
+		$finding.Evidence | Should -Match 'unrecognized scope type'
+	}
+
+	It 'detects inactive scopes nested in principal-resource reviews' {
+		$script:fixture.Reviews[2].scope = @{
+			'@odata.type' = '#microsoft.graph.principalResourceMembershipsScope'
+			principalScopes = @(@{ '@odata.type' = '#microsoft.graph.accessReviewInactiveUsersQueryScope' })
+			resourceScopes = @(@{ '@odata.type' = '#microsoft.graph.accessReviewQueryScope'; query = '/groups/example' })
+		}
+		$result = & $script:path -P2LicenseCount 5 -GovernanceLicenseCount 1 3>$null 6>$null
+		($result.Findings | Where-Object Feature -eq 'Inactive-only access review').ObjectId | Should -Be 'inactive'
+		@($result.Findings | Where-Object { $_.Feature -eq 'Unrecognized access review configuration' -and $_.ObjectId -eq 'inactive' }) | Should -HaveCount 0
+	}
+
+	It 'detects a capacity gap across paged decisions with 3001 distinct users' {
+		$script:fixture.Users = @($script:fixture.Users) + @(3..3001 | ForEach-Object { @{ id = "member-$_"; userType = 'Member' } })
+		$script:fixture.LargeDecisions = @(1..3001 | ForEach-Object { @{ principal = @{ id = "member-$_"; '@odata.type' = '#microsoft.graph.userIdentity' } } })
+		$result = & $script:path -P2LicenseCount 50000 -GovernanceLicenseCount 3000 3>$null 6>$null
+		$check = $result.ReviewCapacityChecks | Where-Object ObjectId -eq 'peer'
+		$check.DistinctMemberUsers | Should -Be 3001
+		$check.Status | Should -Be 'PotentialCapacityGap'
+		$result.ReviewCapacitySummary.DistinctMemberUsersInProgress | Should -Be 3001
 	}
 
 	It 'fails instead of producing an incomplete report on malformed or repeated pages' -TestCases @(

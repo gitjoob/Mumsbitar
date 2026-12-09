@@ -91,7 +91,9 @@ $findings = [System.Collections.Generic.List[object]]::new()
 function Add-ComplianceFinding {
 	param([string]$Feature, [string]$Tier, [string]$ObjectType, [string]$Id, [string]$Name, [string]$Evidence, [string]$Action)
 	$status = if ($Tier -eq 'Governance' -and $GovernanceLicenseCount -eq 0) { 'NoSuppliedGovernanceSeats' }
+		elseif ($Tier -eq 'Governance') { 'GovernanceSeatsNeedVerification' }
 		elseif ($Tier -in 'P2OrGovernance', 'UnclearPackageReview' -and $P2LicenseCount -eq 0 -and $GovernanceLicenseCount -eq 0) { 'NoSuppliedEligibleSeats' }
+		elseif ($Tier -eq 'UnclearPackageReview') { 'PackageReviewLicenseUnclear' }
 		else { 'NeedsAssessment' }
 	$findings.Add([pscustomobject]@{
 		Feature = $Feature; RequiredTier = $Tier; Status = $status
@@ -150,6 +152,7 @@ foreach ($policy in $policies) {
 	}
 }
 
+$reviewAssessments = [System.Collections.Generic.List[object]]::new()
 foreach ($review in $reviews) {
 	if (-not $review.id -or -not $review.scope -or -not $review.Contains('settings') -or -not $review.Contains('stageSettings')) {
 		throw 'Graph returned a review without an ID, scope or settings; assessment stopped.'
@@ -157,33 +160,81 @@ foreach ($review in $reviews) {
 	$id = [string]$review.id
 	$name = [string]$review.displayName
 	$scopeType = [string]$review.scope.'@odata.type'
-	$scopeQuery = [string]$review.scope.query
-	if ($scopeType -match '(?i)accessReviewInactiveUsersQueryScope$') {
+	$reviewScopes = @($review.scope) + @($review.scope.principalScopes) + @($review.scope.resourceScopes)
+	$detected = [System.Collections.Generic.List[string]]::new()
+	if (@($reviewScopes | Where-Object { $_.'@odata.type' -match '(?i)accessReviewInactiveUsersQueryScope$' }).Count) {
+		$detected.Add('Inactive-only scope')
 		Add-ComplianceFinding 'Inactive-only access review' 'Governance' 'Review' $id $name `
-			"Review scope type: $scopeType." 'Check users in scope and Governance license capacity.'
+			'The review scope includes accessReviewInactiveUsersQueryScope.' 'Check reviewed users, reviewers and Governance license capacity.'
 	}
 	$settingsToCheck = if ($null -ne $review.stageSettings -and $review.stageSettings.Count -gt 0) { @($review.stageSettings) } else { @($review.settings) }
+	$peerStages = [System.Collections.Generic.List[string]]::new()
+	$unknownSettings = [System.Collections.Generic.List[string]]::new()
+	$index = 0
 	foreach ($setting in $settingsToCheck) {
+		$index++
+		$location = if ($review.stageSettings.Count -gt 0) { "stage $index" } else { 'review settings' }
+		if ($setting -isnot [System.Collections.IDictionary] -or -not $setting.Contains('recommendationsEnabled')) {
+			$unknownSettings.Add("$location has no recommendationsEnabled value")
+			continue
+		}
 		if ($setting.recommendationsEnabled -ne $true) { continue }
 		$insights = @($setting.recommendationInsightSettings) + @($setting.recommendationInsightsSettings)
 		if (@($insights | Where-Object { $_.'@odata.type' -match '(?i)groupPeerOutlierRecommendationInsightSettings$' }).Count) {
-			Add-ComplianceFinding 'User-to-group affiliation recommendations' 'Governance' 'Review' $id $name `
-				'An enabled review stage uses groupPeerOutlierRecommendationInsightSettings.' 'Check users in scope and Governance license capacity.'
+			$peerStages.Add($location)
+		}
+		foreach ($insight in $insights) {
+			if ($null -ne $insight -and $insight.'@odata.type' -notmatch '(?i)(groupPeerOutlierRecommendationInsightSettings|userLastSignInRecommendationInsightSetting)$') {
+				$unknownSettings.Add("$location contains an unrecognized recommendation insight type")
+			}
 		}
 	}
-	if ($scopeQuery -match '(?i)entitlementManagement/(?:accessPackageAssignments|assignments)') {
+	if ($peerStages.Count) {
+		$detected.Add('User-to-group affiliation recommendations')
+		Add-ComplianceFinding 'User-to-group affiliation recommendations' 'Governance' 'Review' $id $name `
+			"Enabled groupPeerOutlierRecommendationInsightSettings: $($peerStages -join ', ')." 'Check reviewed users, reviewers and Governance license capacity.'
+	}
+	$isPackageReview = @($reviewScopes | Where-Object { [string]$_.query -match '(?i)entitlementManagement/(?:accessPackageAssignments|assignments)' }).Count -gt 0
+	if ($isPackageReview) {
 		Add-ComplianceFinding 'Access package assignment review' 'UnclearPackageReview' 'Review' $id $name `
 			'Review scope targets entitlement-management assignments.' 'Confirm P2 coverage for this exact review configuration with Microsoft.'
 	}
-	else {
-		Add-ComplianceFinding 'Access review' 'P2OrGovernance' 'Review' $id $name `
-			'Configured access review; some review types require higher or separate licensing.' 'Check review scope, usage, reviewers and license eligibility.'
+	elseif ($P2LicenseCount -eq 0 -and $GovernanceLicenseCount -eq 0) {
+		Add-ComplianceFinding 'Access review without supplied eligible seats' 'P2OrGovernance' 'Review' $id $name `
+			'Both supplied P2 and Governance seat counts are zero.' 'Check licensing for review participants and any other eligible subscriptions.'
 	}
+	if ($scopeType -notmatch '(?i)^#microsoft\.graph\.(accessReviewQueryScope|accessReviewInactiveUsersQueryScope|principalResourceMembershipsScope)$') {
+		$unknownSettings.Add("unrecognized scope type '$scopeType'")
+	}
+	if ($scopeType -match '(?i)principalResourceMembershipsScope$') {
+		foreach ($nestedScope in @($review.scope.principalScopes) + @($review.scope.resourceScopes)) {
+			if ($null -ne $nestedScope -and $nestedScope.'@odata.type' -notmatch '(?i)^#microsoft\.graph\.(accessReviewQueryScope|accessReviewInactiveUsersQueryScope|accessReviewPrincipalScope|accessReviewResourceScope)$') {
+				$unknownSettings.Add('unrecognized nested scope type')
+			}
+		}
+	}
+	if ($unknownSettings.Count) {
+		Add-ComplianceFinding 'Unrecognized access review configuration' 'UnknownReviewConfiguration' 'Review' $id $name `
+			($unknownSettings -join '; ') 'Inspect the review configuration and confirm its licensing requirements.'
+	}
+	$classification = if ($detected.Count) { 'GovernanceFeatureDetected' }
+		elseif ($unknownSettings.Count) { 'UnknownConfiguration' }
+		elseif ($isPackageReview) { 'PackageReviewLicenseUnclear' }
+		else { 'NoCheckedGovernanceFeatureDetected' }
+	$reviewAssessments.Add([pscustomobject]@{
+		ObjectType = 'Review'; ObjectId = $id; ObjectName = $name; ReviewStatus = [string]$review.status; StageCount = @($review.stageSettings | Where-Object { $null -ne $_ }).Count
+		Classification = $classification; DetectedFeatures = @($detected.ToArray())
+	})
 }
 foreach ($review in $catalogReviews) {
 	if (-not $review.id) { throw 'Graph returned a catalog review without an ID; assessment stopped.' }
 	Add-ComplianceFinding 'Catalog access review' 'Governance' 'CatalogReview' ([string]$review.id) ([string]$review.displayName) `
 		'Review was returned by the unified catalog-review endpoint.' 'Check users in scope and Governance license capacity.'
+	$reviewAssessments.Add([pscustomobject]@{
+		ObjectType = 'CatalogReview'; ObjectId = [string]$review.id; ObjectName = [string]$review.displayName
+		ReviewStatus = [string]$review.status; StageCount = @($review.stageSettings | Where-Object { $null -ne $_ }).Count
+		Classification = 'GovernanceFeatureDetected'; DetectedFeatures = @('Catalog access review')
+	})
 }
 if ($IncludeLifecycleWorkflows) {
 	$workflows = @(Get-ComplianceCollection "$graph/identityGovernance/lifecycleWorkflows/workflows?`$top=100")
@@ -216,12 +267,55 @@ foreach ($assignment in $assignments) {
 $capacityUpperBound = [long]$P2LicenseCount + [long]$GovernanceLicenseCount
 $packageCapacity = if ($members.Count -gt $capacityUpperBound) { 'PotentialCapacityGap' } else { 'NotProven' }
 $autoCapacity = if ($autoMembers.Count -gt $GovernanceLicenseCount) { 'PotentialCapacityGap' } else { 'NotProven' }
+$reviewCapacityChecks = [System.Collections.Generic.List[object]]::new()
+$allReviewMembers = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$reviewGroups = @($findings | Where-Object { $_.RequiredTier -eq 'Governance' -and $_.ObjectType -in 'Review', 'CatalogReview' } |
+	Group-Object ObjectType, ObjectId)
+if ($reviewGroups.Count) { Write-Host 'Counting distinct reviewed users in in-progress Governance-feature review instances.' }
+foreach ($group in $reviewGroups) {
+	$finding = $group.Group[0]
+	$route = if ($finding.ObjectType -eq 'CatalogReview') { 'unified/definitions' } else { 'definitions' }
+	$definitionUri = "$graph/identityGovernance/accessReviews/$route/$([uri]::EscapeDataString($finding.ObjectId))"
+	$instances = @(Get-ComplianceCollection "$definitionUri/instances?`$top=100")
+	$reviewMembers = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+	$reviewGuests = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+	$unresolved = 0
+	$activeInstances = 0
+	foreach ($instance in $instances) {
+		if (-not $instance.id -or -not $instance.status) { throw 'Graph returned an incomplete access review instance.' }
+		if ($instance.status -ne 'InProgress') { continue }
+		$activeInstances++
+		$decisions = @(Get-ComplianceCollection "$definitionUri/instances/$([uri]::EscapeDataString([string]$instance.id))/decisions?`$top=100")
+		foreach ($decision in $decisions) {
+			$principalId = [string]$decision.principal.id
+			if (-not $principalId) { $unresolved++; continue }
+			if ($userTypes[$principalId] -eq 'Member') {
+				$null = $reviewMembers.Add($principalId)
+				$null = $allReviewMembers.Add($principalId)
+			}
+			elseif ($userTypes[$principalId] -eq 'Guest') { $null = $reviewGuests.Add($principalId) }
+			elseif ($decision.principal.'@odata.type' -notmatch '(?i)servicePrincipalIdentity$') { $unresolved++ }
+		}
+	}
+	$reviewCapacityChecks.Add([pscustomobject]@{
+		ObjectType = $finding.ObjectType; ObjectId = $finding.ObjectId; ObjectName = $finding.ObjectName
+		Features = @($group.Group.Feature); InProgressInstances = $activeInstances
+		DistinctMemberUsers = $reviewMembers.Count; DistinctGuestUsers = $reviewGuests.Count; UnresolvedDecisionItems = $unresolved
+		GovernanceSeats = $GovernanceLicenseCount
+		Status = if ($reviewMembers.Count -gt $GovernanceLicenseCount) { 'PotentialCapacityGap' } elseif ($activeInstances -eq 0) { 'NoInProgressInstances' } else { 'NotProven' }
+	})
+}
+$combinedGovernanceMembers = [System.Collections.Generic.HashSet[string]]::new($autoMembers, [StringComparer]::OrdinalIgnoreCase)
+$combinedGovernanceMembers.UnionWith($allReviewMembers)
 $limitations = @(
 	'This is a partial, configuration-based risk assessment, not a compliance determination or license assignment audit.'
 	'Counts are supplied by the caller; overlapping P2 and Governance seats and unlisted products cannot be resolved from these numbers.'
 	'Delivered package assignees exclude requestors, reviewers, administrators, eligible users, historical use and other workloads; counts are not total licensed population.'
 	'Configured features do not prove active use. Some advanced policy, resource, review and other identity-governance features are not inspected.'
 	'Package review P2 eligibility is unclear in Microsoft documentation and must be confirmed with Microsoft.'
+	'Review counts cover decision principals in InProgress instances of detected Governance-feature reviews only; they exclude future and completed instances, reviewers, administrators and users not yet in decisions.'
+	'The combined Governance comparison deduplicates active-review principals and delivered automatic-policy assignees but omits users of other Governance-only features.'
+	'PIM for Groups access reviews and custom-data resources are not independently detected; catalog reviews using custom data are still flagged as catalog reviews.'
 	'Guest billing, Agent ID, other product terms and prerequisite subscriptions are not calculated.'
 	'The caller must have tenant-wide visibility; catalog-restricted or otherwise partial Graph access is not detectable.'
 )
@@ -244,12 +338,25 @@ $report = [pscustomobject]@{
 		[pscustomobject]@{ Scope = 'Delivered package member assignees only'; Observed = $members.Count; Capacity = $capacityUpperBound; Status = $packageCapacity }
 		[pscustomobject]@{ Scope = 'Delivered automatic-policy member assignees only'; Observed = $autoMembers.Count; Capacity = $GovernanceLicenseCount; Status = $autoCapacity }
 	)
+	ReviewAssessments = @($reviewAssessments.ToArray())
+	ReviewCapacityChecks = @($reviewCapacityChecks.ToArray())
+	ReviewCapacitySummary = [pscustomobject]@{
+		DistinctMemberUsersInProgress = $allReviewMembers.Count; GovernanceSeats = $GovernanceLicenseCount
+		Status = if ($allReviewMembers.Count -gt $GovernanceLicenseCount) { 'PotentialCapacityGap' } else { 'NotProven' }
+	}
+	CombinedGovernanceCapacity = [pscustomobject]@{
+		Scope = 'Delivered automatic-policy assignees and in-progress Governance-feature review principals only'
+		DistinctMemberUsers = $combinedGovernanceMembers.Count; GovernanceSeats = $GovernanceLicenseCount
+		Status = if ($combinedGovernanceMembers.Count -gt $GovernanceLicenseCount) { 'PotentialCapacityGap' } else { 'NotProven' }
+	}
 	Findings = @($findings.ToArray())
 	Limitations = $limitations
 	Sources = @(
 		'https://learn.microsoft.com/en-us/entra/id-governance/licensing-fundamentals'
 		'https://learn.microsoft.com/en-us/entra/id-governance/entitlement-management-access-reviews-create'
 		'https://learn.microsoft.com/en-us/entra/id-governance/microsoft-entra-id-governance-licensing-for-guest-users'
+		'https://learn.microsoft.com/en-us/entra/id-governance/review-recommendations-access-reviews'
+		'https://learn.microsoft.com/en-us/entra/id-governance/create-access-review-pim-for-groups'
 	)
 }
 if ($ReportPath) {
